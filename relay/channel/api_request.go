@@ -206,12 +206,57 @@ func shouldSkipPassthroughHeader(name string) bool {
 // 值是令牌 id 的加盐哈希，不含个人信息，同一令牌永远同一个值。
 const endUserIDPlaceholder = "{end_user_id}"
 
+// HeaderValueNeedsEndUser 供没有令牌的出站路径（渠道探针、拉模型列表）跳过这类头，不把占位符原文发给上游。
+func HeaderValueNeedsEndUser(value string) bool {
+	return strings.Contains(value, endUserIDPlaceholder)
+}
+
 func gatewayEndUserID(info *common.RelayInfo) string {
 	if info == nil || info.TokenId <= 0 {
 		return ""
 	}
 	sum := sha256.Sum256([]byte("twork-enduser:" + strconv.Itoa(info.TokenId)))
 	return hex.EncodeToString(sum[:])[:32]
+}
+
+// 终端用户标识头只允许由网关写：客户端传来的、透传规则或运行时覆盖（param_override 的头操作，
+// 跨重试会残留）给出的同名值一律丢弃，只认当前渠道静态 header_override 里带 {end_user_id} 的声明。
+var gatewayOnlyHeaderNamesLower = []string{"x-derouter-end-user", "x-end-user"}
+
+func isGatewayOnlyHeader(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, n := range gatewayOnlyHeaderNamesLower {
+		if lower == n {
+			return true
+		}
+	}
+	return false
+}
+
+func stripGatewayOnlyHeaders(h http.Header) {
+	for _, n := range gatewayOnlyHeaderNamesLower {
+		h.Del(n)
+	}
+}
+
+func applyGatewayEndUserHeaders(headerOverride map[string]string, info *common.RelayInfo) {
+	for _, n := range gatewayOnlyHeaderNamesLower {
+		delete(headerOverride, n)
+	}
+	if info == nil || info.ChannelMeta == nil {
+		return
+	}
+	id := gatewayEndUserID(info)
+	if id == "" {
+		return
+	}
+	for k, v := range info.ChannelMeta.HeadersOverride {
+		str, ok := v.(string)
+		if !ok || !isGatewayOnlyHeader(k) || !strings.Contains(str, endUserIDPlaceholder) {
+			continue
+		}
+		headerOverride[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(strings.ReplaceAll(str, endUserIDPlaceholder, id))
+	}
 }
 
 func applyHeaderOverridePlaceholders(template string, c *gin.Context, apiKey string, endUserID string) (string, bool, error) {
@@ -362,6 +407,7 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 
 		headerOverride[key] = value
 	}
+	applyGatewayEndUserHeaders(headerOverride, info)
 	return headerOverride, nil
 }
 
@@ -373,6 +419,8 @@ func applyHeaderOverrideToRequest(req *http.Request, headerOverride map[string]s
 	if req == nil {
 		return
 	}
+	// 适配器 SetupRequestHeader 可能已从客户端请求复制过头，这里在最终出站前清掉终端用户标识。
+	stripGatewayOnlyHeaders(req.Header)
 	for key, value := range headerOverride {
 		req.Header.Set(key, value)
 		// set Host in req
@@ -460,6 +508,7 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if err != nil {
 		return nil, err
 	}
+	stripGatewayOnlyHeaders(targetHeader)
 	for key, value := range headerOverride {
 		targetHeader.Set(key, value)
 	}

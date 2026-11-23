@@ -217,6 +217,10 @@ func buildFetchModelsHeaders(channel *model.Channel, key string) (http.Header, e
 		if !ok {
 			return nil, fmt.Errorf("invalid header override for key %s", k)
 		}
+		// 拉模型列表没有用户令牌，终端用户标识头整条不发。
+		if relaychannel.HeaderValueNeedsEndUser(str) {
+			continue
+		}
 		if strings.Contains(str, "{api_key}") {
 			str = strings.ReplaceAll(str, "{api_key}", key)
 		}

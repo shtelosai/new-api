@@ -16,7 +16,6 @@ var derouterEndUserFormat = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
 func endUserTestContext(t *testing.T) *gin.Context {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 	return ctx
@@ -94,4 +93,68 @@ func TestProcessHeaderOverride_ClientHeaderPlaceholderDoesNotExpandEndUserID(t *
 	headers, err := processHeaderOverride(info, ctx)
 	require.NoError(t, err)
 	require.Equal(t, "{end_user_id}", headers["x-upstream-trace"], "客户端内容里不做占位符替换")
+}
+
+func TestProcessHeaderOverride_EndUserIDNotOverridableByPassthroughOrRuntime(t *testing.T) {
+	t.Parallel()
+
+	ctx := endUserTestContext(t)
+	ctx.Request.Header.Set("X-DeRouter-End-User", "someone-else")
+	ctx.Request.Header.Set("X-End-User", "someone-else")
+	info := endUserInfo(176, false)
+	info.ChannelMeta.HeadersOverride["*"] = ""
+	// 运行时覆盖（param_override 头操作）试图删掉或改写声明，也不能生效。
+	info.UseRuntimeHeadersOverride = true
+	info.RuntimeHeadersOverride = map[string]any{
+		"*":                   "",
+		"X-DeRouter-End-User": "{client_header:X-End-User}",
+		"X-End-User":          "spoof",
+	}
+
+	headers, err := processHeaderOverride(info, ctx)
+	require.NoError(t, err)
+	require.Equal(t, gatewayEndUserID(&relaycommon.RelayInfo{TokenId: 176}), headers["x-derouter-end-user"])
+	_, leaked := headers["x-end-user"]
+	require.False(t, leaked)
+}
+
+func TestProcessHeaderOverride_EndUserHeadersDroppedWhenChannelDoesNotDeclare(t *testing.T) {
+	t.Parallel()
+
+	ctx := endUserTestContext(t)
+	ctx.Request.Header.Set("X-DeRouter-End-User", "someone-else")
+	info := &relaycommon.RelayInfo{
+		TokenId: 176,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			HeadersOverride: map[string]any{"*": ""},
+		},
+		UseRuntimeHeadersOverride: true,
+		// 上一个渠道残留的运行时头：当前渠道没声明，就不得发出。
+		RuntimeHeadersOverride: map[string]any{"*": "", "X-DeRouter-End-User": "{end_user_id}"},
+	}
+	headers, err := processHeaderOverride(info, ctx)
+	require.NoError(t, err)
+	_, ok := headers["x-derouter-end-user"]
+	require.False(t, ok)
+}
+
+func TestApplyHeaderOverrideToRequest_StripsAdaptorCopiedEndUserHeaders(t *testing.T) {
+	t.Parallel()
+
+	req := httptest.NewRequest(http.MethodPost, "https://example.com/v1/messages", nil)
+	req.Header.Set("X-End-User", "copied-from-client")
+	req.Header.Set("X-DeRouter-End-User", "copied-from-client")
+
+	applyHeaderOverrideToRequest(req, map[string]string{})
+	require.Empty(t, req.Header.Get("X-End-User"))
+	require.Empty(t, req.Header.Get("X-DeRouter-End-User"))
+
+	applyHeaderOverrideToRequest(req, map[string]string{"x-derouter-end-user": "gw"})
+	require.Equal(t, "gw", req.Header.Get("X-DeRouter-End-User"))
+}
+
+func TestHeaderValueNeedsEndUser(t *testing.T) {
+	t.Parallel()
+	require.True(t, HeaderValueNeedsEndUser("{end_user_id}"))
+	require.False(t, HeaderValueNeedsEndUser("claude-cli/2.1.312"))
 }

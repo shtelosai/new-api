@@ -73,7 +73,7 @@ func buildClaudeAgentProbeCustomHeaders(info *relaycommon.RelayInfo) (map[string
 			continue
 		}
 		str = strings.TrimSpace(strings.ReplaceAll(str, "{api_key}", info.ApiKey))
-		if str == "" || strings.HasPrefix(str, "{client_header:") {
+		if str == "" || strings.HasPrefix(str, "{client_header:") || relaychannel.HeaderValueNeedsEndUser(str) {
 			continue
 		}
 
