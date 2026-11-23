@@ -2,12 +2,15 @@ package channel
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -198,7 +201,20 @@ func shouldSkipPassthroughHeader(name string) bool {
 	return false
 }
 
-func applyHeaderOverridePlaceholders(template string, c *gin.Context, apiKey string) (string, bool, error) {
+// endUserIDPlaceholder 解析为网关按令牌生成的稳定终端用户标识（Derouter 的 X-DeRouter-End-User 用）。
+// 只由网关计算、不取客户端传来的任何值，防止冒充他人或换 id 躲上游按用户的封禁；
+// 值是令牌 id 的加盐哈希，不含个人信息，同一令牌永远同一个值。
+const endUserIDPlaceholder = "{end_user_id}"
+
+func gatewayEndUserID(info *common.RelayInfo) string {
+	if info == nil || info.TokenId <= 0 {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("twork-enduser:" + strconv.Itoa(info.TokenId)))
+	return hex.EncodeToString(sum[:])[:32]
+}
+
+func applyHeaderOverridePlaceholders(template string, c *gin.Context, apiKey string, endUserID string) (string, bool, error) {
 	trimmed := strings.TrimSpace(template)
 	if strings.HasPrefix(trimmed, clientHeaderPlaceholderPrefix) {
 		afterPrefix := trimmed[len(clientHeaderPlaceholderPrefix):]
@@ -222,6 +238,13 @@ func applyHeaderOverridePlaceholders(template string, c *gin.Context, apiKey str
 		return clientHeaderValue, true, nil
 	}
 
+	if strings.Contains(template, endUserIDPlaceholder) {
+		// 拿不到令牌（如渠道测试）时整条不发，不发空值或占位符原文。
+		if endUserID == "" {
+			return "", false, nil
+		}
+		template = strings.ReplaceAll(template, endUserIDPlaceholder, endUserID)
+	}
 	if strings.Contains(template, "{api_key}") {
 		template = strings.ReplaceAll(template, "{api_key}", apiKey)
 	}
@@ -235,6 +258,7 @@ func applyHeaderOverridePlaceholders(template string, c *gin.Context, apiKey str
 // Supported placeholders:
 //   - {api_key}: resolved to the channel API key
 //   - {client_header:<name>}: resolved to the incoming request header value
+//   - {end_user_id}: resolved to a stable gateway-computed hash of the token id (never client-supplied)
 //
 // Header passthrough rules (keys only; values are ignored):
 //   - "*": passthrough all incoming headers by name (excluding unsafe headers)
@@ -328,7 +352,7 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 			continue
 		}
 
-		value, include, err := applyHeaderOverridePlaceholders(str, c, info.ApiKey)
+		value, include, err := applyHeaderOverridePlaceholders(str, c, info.ApiKey, gatewayEndUserID(info))
 		if err != nil {
 			return nil, types.NewError(err, types.ErrorCodeChannelHeaderOverrideInvalid)
 		}
