@@ -215,9 +215,15 @@ func (channel *Channel) PreserveTworkSettings(existing *Channel) error {
 			incoming[field] = value
 		}
 	}
+	// 网关缓存开关只由 CMS / 运维写入，渠道表单不管它：先丢掉表单里的值，再只按（锁内）库值补回。
+	// 控制器与事务各合并一次，若第一次补进的 true 在第二次之前被删，这样才不会把过期的 true 写回。
+	delete(incoming, "twork_instructions_as_developer")
+	if value, present := stored["twork_instructions_as_developer"]; present {
+		incoming["twork_instructions_as_developer"] = value
+	}
 	if formManaged && formRuntime == "legacy" {
-		// 显式保留 legacy 标记，使事务内的二次合并保持幂等；OMP 专属的协议、适配和二级菜单一并清除。
-		for _, field := range []string{"twork_wire_api", "twork_omp_compatibility", "twork_display_mode"} {
+		// 显式保留 legacy 标记，使事务内的二次合并保持幂等；OMP 专属的协议、适配、二级菜单与缓存开关一并清除。
+		for _, field := range []string{"twork_wire_api", "twork_omp_compatibility", "twork_display_mode", "twork_instructions_as_developer"} {
 			delete(incoming, field)
 		}
 		incoming["twork_runtime"] = json.RawMessage(`"legacy"`)

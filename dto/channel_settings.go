@@ -16,17 +16,20 @@ type ChannelSettings struct {
 	// 已验收的图片档位，按 generation/edit 分开；缺省按 1K 能力兜底。
 	TworkImageResolutions map[string][]string `json:"twork_image_resolutions,omitempty"`
 
-	TworkRuntime           string `json:"twork_runtime,omitempty"`
-	TworkWireAPI           string `json:"twork_wire_api,omitempty"`
-	TworkOMPCompatibility  string `json:"twork_omp_compatibility,omitempty"`
-	TworkPiCompatibility   string `json:"twork_pi_compatibility,omitempty"`
-	TworkDisplayMode       string `json:"twork_display_mode,omitempty"`
-	ForceFormat            bool   `json:"force_format,omitempty"`
-	ThinkingToContent      bool   `json:"thinking_to_content,omitempty"`
-	Proxy                  string `json:"proxy"`
-	PassThroughBodyEnabled bool   `json:"pass_through_body_enabled,omitempty"`
-	SystemPrompt           string `json:"system_prompt,omitempty"`
-	SystemPromptOverride   bool   `json:"system_prompt_override,omitempty"`
+	TworkRuntime string `json:"twork_runtime,omitempty"`
+	TworkWireAPI string `json:"twork_wire_api,omitempty"`
+	// 上游只把 input 当作可缓存前缀、顶层 instructions 每次全价（2026-11-22 实测 aitoken/sub2api 链路）时打开：
+	// Responses 请求的长 instructions 挪到 input 开头的 developer 消息，顶层留固定短句。
+	TworkInstructionsAsDeveloper bool   `json:"twork_instructions_as_developer,omitempty"`
+	TworkOMPCompatibility        string `json:"twork_omp_compatibility,omitempty"`
+	TworkPiCompatibility         string `json:"twork_pi_compatibility,omitempty"`
+	TworkDisplayMode             string `json:"twork_display_mode,omitempty"`
+	ForceFormat                  bool   `json:"force_format,omitempty"`
+	ThinkingToContent            bool   `json:"thinking_to_content,omitempty"`
+	Proxy                        string `json:"proxy"`
+	PassThroughBodyEnabled       bool   `json:"pass_through_body_enabled,omitempty"`
+	SystemPrompt                 string `json:"system_prompt,omitempty"`
+	SystemPromptOverride         bool   `json:"system_prompt_override,omitempty"`
 }
 
 type VertexKeyType string

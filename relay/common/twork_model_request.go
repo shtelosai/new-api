@@ -2,6 +2,7 @@ package common
 
 import (
 	"errors"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -84,6 +85,11 @@ func BuildTworkModelRequest(c *gin.Context, info *RelayInfo) ([]byte, error) {
 			}
 		} else {
 			body["store"] = false
+			// 只在原生 OpenAI 适配器、按原样以 Responses 发出的请求上改写；会把 Responses 转成 Chat 的渠道（如高级自定义）
+			// 即使打开开关也不动，否则短句会变成 system、原文变成 developer，改变提示层级。
+			if info.ChannelSetting.TworkInstructionsAsDeveloper && info.ApiType == constant.APITypeOpenAI && c.Request.URL.Path == "/v1/responses" {
+				moveTworkInstructionsToInput(body)
+			}
 			if reasoning, ok := body["reasoning"].(map[string]any); ok {
 				native := tworkModelCompatibility(info, version)
 				if effort, ok := reasoning["effort"].(string); ok {
@@ -381,4 +387,25 @@ func applyOMPThinking(body map[string]any, native dto.TworkPiModelCompatibility,
 		body[key] = value
 	}
 	return nil
+}
+
+// TworkInstructionsStub 是挪走系统提示后顶层留的固定短句；不能留空，留空时上游会补默认提示，
+// 既改变人设又成为新的未缓存尾巴。与桌面端 responses-instructions.ts 的短句保持一致。
+const TworkInstructionsStub = "Follow the developer message at the start of the input; it contains your full instructions."
+
+// tworkInstructionsMinChars 以下视为已处理过（含桌面端已挪动、只剩短句）或本来就短，原样放行，保证幂等。
+const tworkInstructionsMinChars = 2000
+
+// moveTworkInstructionsToInput 把顶层 instructions 挪到 input 开头的 developer 消息，使它进入可缓存前缀。
+func moveTworkInstructionsToInput(body map[string]any) {
+	instructions, ok := body["instructions"].(string)
+	if !ok || utf8.RuneCountInString(instructions) < tworkInstructionsMinChars {
+		return
+	}
+	input, ok := body["input"].([]any)
+	if !ok {
+		return
+	}
+	body["input"] = append([]any{map[string]any{"role": "developer", "content": instructions}}, input...)
+	body["instructions"] = TworkInstructionsStub
 }
