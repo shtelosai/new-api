@@ -234,8 +234,11 @@ func isGatewayOnlyHeader(name string) bool {
 }
 
 func stripGatewayOnlyHeaders(h http.Header) {
-	for _, n := range gatewayOnlyHeaderNamesLower {
-		h.Del(n)
+	// 按实际键大小写无关删除，直接写进 map 的非规范键也清掉。
+	for name := range h {
+		if isGatewayOnlyHeader(name) {
+			delete(h, name)
+		}
 	}
 }
 
@@ -357,7 +360,7 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 			return nil, types.NewError(fmt.Errorf("missing request context for header passthrough"), types.ErrorCodeChannelHeaderOverrideInvalid)
 		}
 		for name := range c.Request.Header {
-			if shouldSkipPassthroughHeader(name) {
+			if shouldSkipPassthroughHeader(name) || isGatewayOnlyHeader(name) {
 				continue
 			}
 			if !passAll {
@@ -381,7 +384,8 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 	}
 
 	for k, v := range headerOverrideSource {
-		if isHeaderPassthroughRuleKey(k) {
+		// 终端用户标识头不走通用解析：运行时或残留的同名值即使写坏也不能让请求报错，静态声明由末尾单独处理。
+		if isHeaderPassthroughRuleKey(k) || isGatewayOnlyHeader(k) {
 			continue
 		}
 		key := strings.TrimSpace(strings.ToLower(k))

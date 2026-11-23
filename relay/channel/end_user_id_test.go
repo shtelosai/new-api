@@ -158,3 +158,31 @@ func TestHeaderValueNeedsEndUser(t *testing.T) {
 	require.True(t, HeaderValueNeedsEndUser("{end_user_id}"))
 	require.False(t, HeaderValueNeedsEndUser("claude-cli/2.1.312"))
 }
+
+func TestProcessHeaderOverride_MalformedRuntimeEndUserValueDoesNotFailRequest(t *testing.T) {
+	t.Parallel()
+
+	info := endUserInfo(176, false)
+	info.UseRuntimeHeadersOverride = true
+	// 写坏的 client_header 模板在通用解析里会报 header_override_invalid；保留头必须绕开它。
+	info.RuntimeHeadersOverride = map[string]any{
+		"User-Agent":          "claude-cli/2.1.312",
+		"X-DeRouter-End-User": "{client_header:X-End-User} broken",
+		"X-End-User":          "{client_header:}",
+	}
+	headers, err := processHeaderOverride(info, endUserTestContext(t))
+	require.NoError(t, err)
+	require.Equal(t, gatewayEndUserID(&relaycommon.RelayInfo{TokenId: 176}), headers["x-derouter-end-user"])
+}
+
+func TestStripGatewayOnlyHeaders_RemovesNonCanonicalKeys(t *testing.T) {
+	t.Parallel()
+
+	h := http.Header{}
+	h["x-end-user"] = []string{"raw"}
+	h["X-DEROUTER-END-USER"] = []string{"raw"}
+	h.Set("User-Agent", "ua")
+	stripGatewayOnlyHeaders(h)
+	require.Len(t, h, 1)
+	require.Equal(t, "ua", h.Get("User-Agent"))
+}
