@@ -203,7 +203,10 @@ func ClearChannelAffinityCacheAll() int {
 		keys = nil
 	}
 	if len(keys) > 0 {
-		if _, err := cache.DeleteMany(keys); err != nil {
+		unlock := lockAffinityBindingForMemory() // 与降级比较写入共用一把锁（内存缓存下）
+		_, err := cache.DeleteMany(keys)
+		unlock()
+		if err != nil {
 			common.SysError(fmt.Sprintf("channel affinity cache delete many failed: err=%v", err))
 		}
 	}
@@ -238,7 +241,9 @@ func ClearChannelAffinityCacheByRuleName(ruleName string) (int, error) {
 	}
 
 	cache := getChannelAffinityCache()
+	unlock := lockAffinityBindingForMemory() // 与降级比较写入共用一把锁（内存缓存下）
 	deleted, err := cache.DeleteByPrefix(ruleName)
+	unlock()
 	if err != nil {
 		return 0, err
 	}
