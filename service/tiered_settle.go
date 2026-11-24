@@ -146,3 +146,23 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
 
 	return true, tr.ActualQuotaAfterGroup, &tr
 }
+
+// cacheReadFreeTieredTokens 缓存续期请求的分档计费参数：从用量里拿掉缓存读取再重建，缓存读取不再折进输入或单独计价；
+// 分档判断仍按原始上下文长度（len），档位不因免掉缓存读取而变。
+func cacheReadFreeTieredTokens(usage *dto.Usage, isClaudeUsageSemantic bool, usedVars map[string]bool, original billingexpr.TokenParams) billingexpr.TokenParams {
+	if usage == nil || usage.PromptTokensDetails.CachedTokens <= 0 {
+		return original
+	}
+	free := *usage
+	if !isClaudeUsageSemantic {
+		// 非 Claude 口径的 prompt_tokens 含缓存读取，一并扣掉。
+		free.PromptTokens -= usage.PromptTokensDetails.CachedTokens
+		if free.PromptTokens < 0 {
+			free.PromptTokens = 0
+		}
+	}
+	free.PromptTokensDetails.CachedTokens = 0
+	params := BuildTieredTokenParams(&free, isClaudeUsageSemantic, usedVars)
+	params.Len = original.Len
+	return params
+}

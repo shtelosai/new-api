@@ -22,10 +22,12 @@ import (
 )
 
 type textQuotaSummary struct {
-	PromptTokens             int
-	CompletionTokens         int
-	TotalTokens              int
-	CacheTokens              int
+	PromptTokens     int
+	CompletionTokens int
+	TotalTokens      int
+	CacheTokens      int
+	// CacheReadFree 缓存续期请求：缓存读取部分不收费（见 common.TworkUsage.CacheReadFree）。
+	CacheReadFree            bool
 	CacheCreationTokens      int
 	CacheCreationTokens5m    int
 	CacheCreationTokens1h    int
@@ -202,6 +204,7 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 		UsageSemantic:         usageSemanticFromUsage(relayInfo, usage),
 	}
 	summary.IsClaudeUsageSemantic = summary.UsageSemantic == "anthropic"
+	summary.CacheReadFree = common.GetTworkUsage(ctx).CacheReadFree()
 
 	if usage == nil {
 		usage = &dto.Usage{
@@ -272,6 +275,10 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 				baseTokens = baseTokens.Sub(dCacheTokens)
 			}
 			cachedTokensWithRatio = dCacheTokens.Mul(dCacheRatio)
+			if summary.CacheReadFree {
+				// 缓存续期：缓存读取部分不收费，其余照常。
+				cachedTokensWithRatio = decimal.Zero
+			}
 		}
 
 		var cachedCreationTokensWithRatio decimal.Decimal
@@ -381,6 +388,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			tieredUsedVars = billingexpr.UsedVars(snap.ExprString)
 		}
 		tieredTokens = BuildTieredTokenParams(billingUsage, summary.IsClaudeUsageSemantic, tieredUsedVars)
+		if summary.CacheReadFree {
+			tieredTokens = cacheReadFreeTieredTokens(billingUsage, summary.IsClaudeUsageSemantic, tieredUsedVars, tieredTokens)
+		}
 		tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, tieredTokens)
 		if tieredOk {
 			tieredBillingApplied = true
@@ -442,6 +452,10 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		other = GenerateTextOtherInfo(ctx, relayInfo, summary.ModelRatio, summary.GroupRatio, summary.CompletionRatio, summary.CacheTokens, summary.CacheRatio, summary.ModelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	}
 	appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
+	if summary.CacheReadFree && summary.CacheTokens > 0 {
+		// 缓存续期：这次的缓存读取没有收费，账单核对时据此区分。
+		other["twork_cache_read_free"] = true
+	}
 	if adminRejectReason != "" {
 		other["reject_reason"] = adminRejectReason
 	}
