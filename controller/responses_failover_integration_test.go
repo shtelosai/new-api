@@ -300,7 +300,7 @@ func (w leaveAfterCompleted) Flush() {
 func TestResponsesStreamClientDisconnectAfterEndKeepsRules(t *testing.T) {
 	var hosts []string
 	broken := true
-	router, name, _ := setupResponsesFailoverTest(t, relayRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+	router, name, channels := setupResponsesFailoverTest(t, relayRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		hosts = append(hosts, req.URL.Host)
 		if req.URL.Host == "channel-9700.test" && broken {
 			return &http.Response{StatusCode: 503, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"type":"server_error","message":"upstream service error"}}`)), Request: req}, nil
@@ -325,9 +325,23 @@ func TestResponsesStreamClientDisconnectAfterEndKeepsRules(t *testing.T) {
 		return hosts
 	}
 	require.Equal(t, []string{"channel-9700.test", "channel-9701.test"}, send("stay-on-b"))
+	// 读完即断开也要记上会话绑定：冷却期内会话粘在换过去的渠道。
+	bound := responsesAffinityChannel(t, name, "stay-on-b")
+	assert.Equal(t, channels[1].Id, bound, "换渠道成功后会话粘到新渠道，读完即断开也要记上")
 	broken = false
 	time.Sleep(1100 * time.Millisecond)
 	assert.Equal(t, []string{"channel-9700.test"}, send("probe-stream"), "冷却到期放一个请求试探")
 	assert.Equal(t, []string{"channel-9700.test"}, send("new-stream"), "试探成功后新会话回到最高优先级")
-	assert.Equal(t, []string{"channel-9701.test"}, send("stay-on-b"), "换渠道成功后会话粘到新渠道，读完即断开也要记上")
+	// 降级绑定只保留到主渠道冷却结束（P-000133/P-000135），之后这个会话也回到最高优先级。
+	assert.Equal(t, []string{"channel-9700.test"}, send("stay-on-b"), "主渠道恢复后，降级过的会话也回到最高优先级")
+}
+
+func responsesAffinityChannel(t *testing.T, name, session string) int {
+	t.Helper()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(fmt.Sprintf(`{"model":%q,"prompt_cache_key":%q}`, name, session)))
+	c.Request.Header.Set("Content-Type", "application/json")
+	id, found := service.GetPreferredChannelByAffinity(c, name, "default")
+	require.True(t, found, "应已记下会话绑定")
+	return id
 }

@@ -73,6 +73,8 @@ type channelSoftCooldownLogInfo struct {
 	CacheDegraded           bool
 	AffinityCleared         bool
 	FailoverOutcomeRecorded bool
+	// 降级绑定只保留到高优先级渠道恢复（见 channel_affinity_fallback.go），记下秒数便于核对。
+	AffinityFallbackSeconds int
 }
 
 type ChannelSoftCooldownEntry struct {
@@ -285,6 +287,7 @@ func AppendChannelSoftCooldownAdminInfo(c *gin.Context, adminInfo map[string]int
 		"cache_degraded":            info.CacheDegraded,
 		"stream_semantic_committed": streamCommitted,
 		"affinity_cleared":          info.AffinityCleared,
+		"affinity_fallback_seconds": info.AffinityFallbackSeconds,
 	}
 }
 

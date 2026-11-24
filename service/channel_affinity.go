@@ -745,8 +745,16 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 	if ttlSeconds <= 0 {
 		ttlSeconds = 3600
 	}
+	ttl := time.Duration(ttlSeconds) * time.Second
+	if meta, ok := getChannelAffinityMeta(c); ok {
+		// 因高优先级渠道冷却才落到这里：只绑到它恢复为止，之后重新按优先级选。
+		if fallback, ok := fallbackAffinityTTL(c, channelID, meta.ModelName, time.Now()); ok && fallback < ttl {
+			ttl = fallback
+			recordAffinityFallbackForLog(c, ttl)
+		}
+	}
 	cache := getChannelAffinityCache()
-	if err := cache.SetWithTTL(cacheKey, channelID, time.Duration(ttlSeconds)*time.Second); err != nil {
+	if err := cache.SetWithTTL(cacheKey, channelID, ttl); err != nil {
 		common.SysError(fmt.Sprintf("channel affinity cache set failed: key=%s, err=%v", cacheKey, err))
 	}
 }
