@@ -484,3 +484,26 @@ func TestDistributeClaudeWithoutCandidatesDoesNotSetRetryAfter(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	assert.Empty(t, rec.Header().Get("Retry-After"))
 }
+
+// P-000133 真实链路：粘住的高优先级渠道在冷却 → 删绑定改选低优先级 → 成功后绑到低优先级；
+// 冷却期内同一会话再来仍走低优先级（第二次成功不能把绑定续成完整 TTL）；冷却结束后回到高优先级。
+func TestDistributeCoolingFallbackAffinityReturnsToPrimaryAfterCooldown(t *testing.T) {
+	setupDistributorTokenAffinityDB(t)
+	setupDistributorSoftCooldown(t, true, 1)
+	modelName := "gpt-5"
+	affinityKey := fmt.Sprintf("responses-fallback-return-%d", time.Now().UnixNano())
+	seedDistributorChannel(t, 4261, modelName, int64(10))
+	seedDistributorChannel(t, 4262, modelName, int64(0))
+	model.InitChannelCache()
+	seedAffinityChannel(t, modelName, "default", affinityKey, 4261)
+	service.RecordChannelSoftCooldown(nil, 4261, modelName, 502, "server_error")
+
+	require.Equal(t, 4262, requestDistributedChannel(t, 0, "default", affinityKey, http.StatusOK), "主渠道冷却，改走备用")
+	assertAffinityStillPointsTo(t, modelName, "default", affinityKey, 4262)
+	require.Equal(t, 4262, requestDistributedChannel(t, 0, "default", affinityKey, http.StatusOK), "冷却期内仍粘备用渠道")
+
+	require.Eventually(t, func() bool {
+		return requestDistributedChannel(t, 0, "default", affinityKey, http.StatusOK) == 4261
+	}, 4*time.Second, 100*time.Millisecond, "主渠道冷却结束后，这个会话回到主渠道")
+	assertAffinityStillPointsTo(t, modelName, "default", affinityKey, 4261)
+}

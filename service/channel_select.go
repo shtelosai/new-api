@@ -149,6 +149,7 @@ func getRandomSatisfiedChannelSkippingSoftCooldown(param *RetryParam, group stri
 			earliestEntry = entry
 		}
 		recordSoftCooldownSkippedChannelForLog(param.Ctx, channel.Id)
+		recordAffinityCoolingCandidate(param.Ctx, channel.Id, param.ModelName)
 		channelSoftCooldownSkipped.WithLabelValues(strconv.Itoa(channel.Id)).Inc()
 		if !copiedExclusions {
 			localExcludedChannelIds = make(map[int]struct{}, len(excludedChannelIds)+1)

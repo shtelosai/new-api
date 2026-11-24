@@ -265,6 +265,8 @@ func Distribute() func(c *gin.Context) {
 						}
 					}
 					if rejectedByCooldown {
+						// 记下被拒的亲和渠道：重选落到更低优先级渠道时，那边的绑定只保留到它冷却结束。
+						service.RecordAffinityCoolingCandidate(c, preferred.Id, modelRequest.Model)
 						deleteCoolingAffinityBinding(c)
 					} else if !affinityUsable && !rejectedByTokenFilter && !service.ShouldKeepChannelAffinityOnChannelDisabled() {
 						service.ClearCurrentChannelAffinityCache(c)

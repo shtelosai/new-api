@@ -1,19 +1,72 @@
 package service
 
 import (
+	"context"
 	"fmt"
-	"strconv"
+	"sync"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/cachex"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/samber/hot"
 )
 
-// 降级绑定：会话原本的高优先级渠道在软冷却（自己这次失败换了渠道，或选路时跳过了冷却中的渠道），
+// 降级绑定：会话原本的高优先级渠道在软冷却（选路时跳过了冷却中的渠道，或本请求在它上面失败被冷却），
 // 请求落到了低优先级渠道。成功后若照常按完整 TTL 绑定，之后每次成功都会续期，冷却结束也回不去；
 // 2026-11-23 P-000133（214→228）、P-000135（269→216）都是这样被粘在缓存不稳的备用渠道上。
-// 这里把这种绑定的有效期压到「被跳过的高优先级渠道恢复可选」为止，到期后重新按优先级选回主渠道。
+// 这里把这种绑定的有效期压到「那些高优先级渠道恢复可选」为止，并把这个期限单独存下来：
+// 冷却期内同一会话再次直接命中备用渠道成功，也只续到原期限，不会恢复完整 TTL；到期后重新按优先级选。
+
+const (
+	channelAffinityFallbackNamespace = "new-api:channel_affinity_fallback:v1"
+	channelAffinityFallbackCapacity  = 50_000
+	channelAffinityFallbackTimeout   = 200 * time.Millisecond
+	ginKeyAffinityCoolingCandidates  = "channel_affinity_cooling_candidates"
+)
+
+// channelAffinityFallbackEntry 某个会话绑定是降级绑定：绑在 ChannelID 上，只到 UntilMs 为止。
+type channelAffinityFallbackEntry struct {
+	ChannelID int   `json:"channel_id"`
+	UntilMs   int64 `json:"until_ms"`
+}
+
+type affinityCoolingCandidate struct {
+	ChannelID int
+	ModelName string
+}
+
+var (
+	channelAffinityFallbackOnce  sync.Once
+	channelAffinityFallbackCache *cachex.HybridCache[channelAffinityFallbackEntry]
+)
+
+func getChannelAffinityFallbackCache() *cachex.HybridCache[channelAffinityFallbackEntry] {
+	channelAffinityFallbackOnce.Do(func() {
+		channelAffinityFallbackCache = cachex.NewHybridCache[channelAffinityFallbackEntry](cachex.HybridCacheConfig[channelAffinityFallbackEntry]{
+			Namespace: cachex.Namespace(channelAffinityFallbackNamespace),
+			Redis:     common.RDB,
+			RedisEnabled: func() bool {
+				return common.RedisEnabled && common.RDB != nil
+			},
+			RedisCodec: cachex.JSONCodec[channelAffinityFallbackEntry]{},
+			Memory: func() *hot.HotCache[string, channelAffinityFallbackEntry] {
+				return hot.NewHotCache[string, channelAffinityFallbackEntry](hot.LRU, channelAffinityFallbackCapacity).
+					WithTTL(time.Hour).
+					WithJanitor().
+					Build()
+			},
+		})
+	})
+	return channelAffinityFallbackCache
+}
+
+// 收尾时请求可能已经结束（读完即断开），缓存读写不能用请求的 context，否则 Redis 直接失败。
+func channelAffinityFallbackContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), channelAffinityFallbackTimeout)
+}
 
 // affinityChannelPriority 取渠道优先级；测试里替换。
 var affinityChannelPriority = func(channelID int) (int64, bool) {
@@ -24,96 +77,138 @@ var affinityChannelPriority = func(channelID int) (int64, bool) {
 	return channel.GetPriority(), true
 }
 
-// peekChannelSoftCooldownAvailableAt 只读冷却记录，不领恢复试探名额（GetChannelSoftCooldown 到期后会领）。
-func peekChannelSoftCooldownAvailableAt(c *gin.Context, channelID int, modelName string, now time.Time) (time.Time, bool) {
-	if !operation_setting.IsSoftFailureCooldownEnabled() || softCooldownCacheCircuitOpen(c) {
-		return time.Time{}, false
+// recordAffinityCoolingCandidate 记下本请求里确认在冷却的渠道（选路跳过的、本请求失败被冷却的），
+// 连同当时写冷却用的模型名，收尾写绑定时按同一个键去查。
+func recordAffinityCoolingCandidate(c *gin.Context, channelID int, modelName string) {
+	if c == nil || channelID <= 0 || modelName == "" {
+		return
 	}
-	ctx, cancel := channelSoftCooldownCacheContext(c)
+	var list []affinityCoolingCandidate
+	if v, ok := c.Get(ginKeyAffinityCoolingCandidates); ok {
+		list, _ = v.([]affinityCoolingCandidate)
+	}
+	for _, item := range list {
+		if item.ChannelID == channelID && item.ModelName == modelName {
+			return
+		}
+	}
+	c.Set(ginKeyAffinityCoolingCandidates, append(list, affinityCoolingCandidate{ChannelID: channelID, ModelName: modelName}))
+}
+
+// RecordAffinityCoolingCandidate 供 distributor 在亲和渠道因冷却被拒时记下它。
+func RecordAffinityCoolingCandidate(c *gin.Context, channelID int, modelName string) {
+	recordAffinityCoolingCandidate(c, channelID, modelName)
+}
+
+func affinityCoolingCandidates(c *gin.Context) []affinityCoolingCandidate {
+	if c == nil {
+		return nil
+	}
+	v, ok := c.Get(ginKeyAffinityCoolingCandidates)
+	if !ok {
+		return nil
+	}
+	list, _ := v.([]affinityCoolingCandidate)
+	return list
+}
+
+// peekChannelSoftCooldownExpiresAt 只读冷却记录的到期时间，不领恢复试探名额（GetChannelSoftCooldown 到期后会领）。
+// 已到期（含等恢复试探的）一律算可选：试探名额与再失败由正常选路负责。
+func peekChannelSoftCooldownExpiresAt(channelID int, modelName string, now time.Time) (time.Time, bool, error) {
+	ctx, cancel := channelAffinityFallbackContext()
 	defer cancel()
 	entry, found, err := getChannelSoftCooldownCache().GetWithContext(ctx, fmt.Sprintf("%d:%s", channelID, modelName))
-	if err != nil || !found {
-		return time.Time{}, false
+	if err != nil {
+		return time.Time{}, false, err
 	}
-	if entry.ExpiresAt.After(now) {
-		return entry.ExpiresAt, true
+	if !found || !entry.ExpiresAt.After(now) {
+		return time.Time{}, false, nil
 	}
-	if entry.ProbeAfterExpiry {
-		// 已到期、等恢复试探：很快就能再选，按一个试探间隔算。
-		return now.Add(responsesRecoveryProbeInterval), true
-	}
-	return time.Time{}, false
+	return entry.ExpiresAt, true, nil
 }
 
-// coolingCandidateChannelIDs 本请求里因冷却没用上的渠道：选路时跳过的，加上本请求失败后换掉的。
-func coolingCandidateChannelIDs(c *gin.Context, boundChannelID int) []int {
-	seen := map[int]struct{}{boundChannelID: {}}
-	ids := make([]int, 0, 4)
-	add := func(id int) {
-		if id <= 0 {
-			return
-		}
-		if _, ok := seen[id]; ok {
-			return
-		}
-		seen[id] = struct{}{}
-		ids = append(ids, id)
-	}
-	if info, ok := getSoftCooldownLogInfo(c); ok {
-		for _, id := range info.SkippedChannelIDs {
-			add(id)
-		}
-	}
-	if c != nil {
-		for _, raw := range c.GetStringSlice("use_channel") {
-			if id, err := strconv.Atoi(raw); err == nil {
-				add(id)
-			}
-		}
-	}
-	return ids
-}
-
-// fallbackAffinityTTL 若这次绑定的渠道是因更高优先级渠道冷却而降级选中的，返回绑定该保留多久。
-func fallbackAffinityTTL(c *gin.Context, boundChannelID int, modelName string, now time.Time) (time.Duration, bool) {
-	if c == nil || boundChannelID <= 0 || modelName == "" || !operation_setting.IsSoftFailureCooldownEnabled() {
-		return 0, false
-	}
-	candidates := coolingCandidateChannelIDs(c, boundChannelID)
+// newFallbackDeadline 本请求是否因更高优先级渠道冷却才落到 boundChannelID；是则返回该绑定保留到何时。
+// 高优先级渠道在本请求里确实冷却过、此刻已恢复（如被并发试探放开）时，返回 now：绑定立刻到期，下一请求就回去。
+func newFallbackDeadline(c *gin.Context, boundChannelID int, now time.Time) (time.Time, bool) {
+	candidates := affinityCoolingCandidates(c)
 	if len(candidates) == 0 {
-		return 0, false
+		return time.Time{}, false
 	}
 	boundPriority, ok := affinityChannelPriority(boundChannelID)
 	if !ok {
-		return 0, false
+		return time.Time{}, false
 	}
-	var earliest time.Time
-	for _, id := range candidates {
-		priority, ok := affinityChannelPriority(id)
+	var deadline time.Time
+	found := false
+	for _, item := range candidates {
+		if item.ChannelID == boundChannelID {
+			continue
+		}
+		priority, ok := affinityChannelPriority(item.ChannelID)
 		if !ok || priority <= boundPriority {
 			continue
 		}
-		availableAt, cooling := peekChannelSoftCooldownAvailableAt(c, id, modelName, now)
+		expiresAt, cooling, err := peekChannelSoftCooldownExpiresAt(item.ChannelID, item.ModelName, now)
+		if err != nil {
+			channelSoftCooldownCacheErrors.WithLabelValues("affinity_fallback_get").Inc()
+			// 读不到就按冷却时长兜底，宁可早点回去试，也不绑满完整 TTL。
+			expiresAt, cooling = now.Add(time.Duration(operation_setting.GetSoftFailureCooldownSeconds())*time.Second), true
+		}
 		if !cooling {
-			continue
+			expiresAt = now
 		}
-		if earliest.IsZero() || availableAt.Before(earliest) {
-			earliest = availableAt
+		if !found || expiresAt.Before(deadline) {
+			deadline, found = expiresAt, true
 		}
 	}
-	if earliest.IsZero() {
-		return 0, false
-	}
-	ttl := earliest.Sub(now)
-	if ttl < time.Second {
-		ttl = time.Second
-	}
-	return ttl, true
+	return deadline, found
 }
 
-func recordAffinityFallbackForLog(c *gin.Context, ttl time.Duration) {
-	info := getOrCreateSoftCooldownLogInfo(c)
-	if info != nil {
-		info.AffinityFallbackSeconds = int((ttl + time.Second - 1) / time.Second)
+// affinityBindingTTL 写绑定前算有效期，返回 bind=false 表示这次不写绑定（并删掉现有绑定），下一请求重新按优先级选：
+//   - 新的降级绑定：存下期限，绑定只保留到那时；高优先级渠道此刻已恢复则不绑。
+//   - 冷却期内同一备用渠道续绑：沿用原期限，过了期限就不再绑。
+//   - 绑到别的渠道（已回到主渠道或换了渠道）：清掉降级记录，按完整 TTL。
+func affinityBindingTTL(c *gin.Context, cacheKey string, boundChannelID int, fullTTL time.Duration) (time.Duration, bool) {
+	if c == nil || cacheKey == "" || boundChannelID <= 0 || !operation_setting.IsSoftFailureCooldownEnabled() {
+		return fullTTL, true
 	}
+	now := time.Now()
+	cache := getChannelAffinityFallbackCache()
+	ctx, cancel := channelAffinityFallbackContext()
+	defer cancel()
+
+	if deadline, ok := newFallbackDeadline(c, boundChannelID, now); ok {
+		ttl := deadline.Sub(now)
+		if ttl < fullTTL {
+			if ttl < minFallbackBindingTTL {
+				_, _ = cache.DeleteMany([]string{cacheKey})
+				return 0, false
+			}
+			if err := cache.SetWithTTLContext(ctx, cacheKey, channelAffinityFallbackEntry{ChannelID: boundChannelID, UntilMs: deadline.UnixMilli()}, ttl); err != nil {
+				common.SysError(fmt.Sprintf("channel affinity fallback set failed: err=%v", err))
+			}
+			return ttl, true
+		}
+	}
+
+	entry, found, err := cache.GetWithContext(ctx, cacheKey)
+	if err != nil || !found {
+		return fullTTL, true
+	}
+	if entry.ChannelID == boundChannelID {
+		ttl := time.UnixMilli(entry.UntilMs).Sub(now)
+		if ttl >= minFallbackBindingTTL {
+			if ttl > fullTTL {
+				ttl = fullTTL
+			}
+			return ttl, true
+		}
+		_, _ = cache.DeleteMany([]string{cacheKey})
+		return 0, false
+	}
+	_, _ = cache.DeleteMany([]string{cacheKey})
+	return fullTTL, true
 }
+
+// minFallbackBindingTTL 降级期限剩得比这还少就不再绑定，直接让下一请求按优先级选。
+const minFallbackBindingTTL = 100 * time.Millisecond
