@@ -3,6 +3,7 @@ package common
 import (
 	"net/http"
 	"regexp"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -25,7 +26,11 @@ var tworkUsageHashPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 func ParseTworkUsageHeaders(header http.Header) TworkUsage {
 	var usage TworkUsage
-	usage.TurnHeaderPresent = len(header.Values("X-Twork-Turn")) > 0
+	for _, value := range header.Values("X-Twork-Turn") {
+		if strings.TrimSpace(value) != "" {
+			usage.TurnHeaderPresent = true
+		}
+	}
 	for name, target := range map[string]*string{"X-Twork-Turn": &usage.Turn, "X-Twork-Session": &usage.Session} {
 		values := header.Values(name)
 		if len(values) == 1 && tworkUsageHashPattern.MatchString(values[0]) {

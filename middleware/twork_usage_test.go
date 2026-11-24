@@ -34,7 +34,10 @@ func TestCaptureTworkUsage(t *testing.T) {
 			c.Request.Header.Set("X-Twork-Session", tc.session)
 			c.Request.Header.Set("X-Twork-Aux", tc.aux)
 			CaptureTworkUsage(c)
-			assert.Equal(t, tc.want, common.GetTworkUsage(c))
+			got := common.GetTworkUsage(c)
+			assert.Equal(t, strings.TrimSpace(tc.turn) != "", got.TurnHeaderPresent, "带了非空回合头就不按续期免读")
+			got.TurnHeaderPresent = false
+			assert.Equal(t, tc.want, got)
 			assert.False(t, c.IsAborted())
 			assert.Equal(t, tc.session, c.GetHeader("X-Twork-Session"), "logging must not change affinity inputs")
 		})
@@ -57,6 +60,6 @@ func TestCaptureTworkUsage(t *testing.T) {
 			c.Request.Header.Add(key, value)
 		}
 		CaptureTworkUsage(c)
-		assert.Equal(t, common.TworkUsage{}, common.GetTworkUsage(c))
+		assert.Equal(t, common.TworkUsage{TurnHeaderPresent: true}, common.GetTworkUsage(c), "重复回合头：归属全部丢弃，也不能按续期免读")
 	})
 }
