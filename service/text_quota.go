@@ -204,7 +204,8 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 		UsageSemantic:         usageSemanticFromUsage(relayInfo, usage),
 	}
 	summary.IsClaudeUsageSemantic = summary.UsageSemantic == "anthropic"
-	summary.CacheReadFree = common.GetTworkUsage(ctx).CacheReadFree()
+	// 缓存续期只针对 Claude 的提示缓存（5 分钟过期）；别的模型带同样的请求头也照常扣。
+	summary.CacheReadFree = common.GetTworkUsage(ctx).CacheReadFree() && strings.HasPrefix(strings.ToLower(summary.ModelName), "claude")
 
 	if usage == nil {
 		usage = &dto.Usage{

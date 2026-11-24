@@ -103,3 +103,13 @@ func TestCacheKeepaliveOpenRouterClaudeUsage(t *testing.T) {
 	assert.Equal(t, 4+2600+5, normal.Quota)
 	assert.Equal(t, 4+5, free.Quota)
 }
+
+// 续期免读只给 Claude：其他模型带同样的请求头，缓存读取照常按倍率收费。
+func TestCacheKeepaliveDoesNotApplyToNonClaudeModels(t *testing.T) {
+	usage := &dto.Usage{PromptTokens: 26004, CompletionTokens: 1, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 26000}}
+	info := keepaliveRelayInfo(types.RelayFormatOpenAI)
+	info.OriginModelName = "gpt-5"
+	free := calculateTextQuotaSummary(keepaliveContext(keepalive), info, usage)
+	assert.False(t, free.CacheReadFree)
+	assert.Equal(t, 4+2600+5, free.Quota)
+}
