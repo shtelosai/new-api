@@ -3,8 +3,11 @@ package service
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"sync"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
@@ -38,9 +41,10 @@ type affinityCoolingCandidate struct {
 	ModelName string
 }
 
-// affinityBindingSnapshot 选路时读到的绑定：缓存键、渠道与降级期限（零值表示普通绑定）。
+// affinityBindingSnapshot 选路时读到的绑定：缓存键、原始值、渠道与降级期限（零值表示普通绑定）。
 type affinityBindingSnapshot struct {
 	CacheKey  string
+	RawValue  int
 	ChannelID int
 	Deadline  time.Time
 }
@@ -175,31 +179,80 @@ func newFallbackDeadline(c *gin.Context, boundChannelID int, now time.Time) (tim
 	return deadline, found
 }
 
+// affinityBindingWrite 一次绑定写入：写什么、写多久；Expect 非空时只在当前值仍等于它时才写（续绑用的比较写入）。
+type affinityBindingWrite struct {
+	Value  int
+	TTL    time.Duration
+	Expect *int
+}
+
 // affinityBindingValue 写绑定前决定写什么、写多久；write=false 表示这次不写（不删现有绑定，免得误删并发请求刚写的新绑定）。
-func affinityBindingValue(c *gin.Context, cacheKey string, boundChannelID int, fullTTL time.Duration) (value int, ttl time.Duration, write bool) {
+func affinityBindingValue(c *gin.Context, cacheKey string, boundChannelID int, fullTTL time.Duration) (affinityBindingWrite, bool) {
+	plain := affinityBindingWrite{Value: boundChannelID, TTL: fullTTL}
 	if c == nil || boundChannelID <= 0 || boundChannelID >= affinityDeadlineFactor || !operation_setting.IsSoftFailureCooldownEnabled() {
-		return boundChannelID, fullTTL, true
+		return plain, true
 	}
 	now := time.Now()
+	var expect *int
 	deadline, fallback := newFallbackDeadline(c, boundChannelID, now)
 	if !fallback {
-		// 本请求是靠同一个键上的降级绑定选到这个渠道的：续绑沿用同一期限。
+		// 本请求是靠同一个键上的降级绑定选到这个渠道的：续绑沿用同一期限，并且只在绑定仍是读到的那一条时才续，
+		// 免得并发请求已经写回主渠道（如提前试探恢复）后，被这条备用请求盖回去。
 		if snapshot, ok := getAffinityBindingSnapshot(c); ok && !snapshot.Deadline.IsZero() && snapshot.CacheKey == cacheKey && snapshot.ChannelID == boundChannelID {
 			deadline, fallback = snapshot.Deadline, true
+			raw := snapshot.RawValue
+			expect = &raw
 		}
 	}
 	if !fallback {
-		return boundChannelID, fullTTL, true
+		return plain, true
 	}
 	deadline = time.UnixMilli(deadline.UnixMilli()) // 绑定值存到毫秒，读写两边按同一个期限判断
 	remaining := deadline.Sub(now)
 	if remaining < minFallbackBindingTTL {
-		return 0, 0, false
+		return affinityBindingWrite{}, false
 	}
+	ttl := fullTTL
 	if remaining < fullTTL {
 		ttl = remaining
-	} else {
-		ttl = fullTTL
 	}
-	return encodeAffinityValue(boundChannelID, deadline), ttl, true
+	return affinityBindingWrite{Value: encodeAffinityValue(boundChannelID, deadline), TTL: ttl, Expect: expect}, true
+}
+
+// 比较写入：当前值仍等于读到的那条才写，Redis 下一步完成。
+const compareAndSetAffinityScript = `if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+  return 1
+end
+return 0`
+
+// 内存缓存（单实例）下，所有绑定写入都过这把锁，比较写入才不会和普通写入交错。
+var affinityBindingWriteMu sync.Mutex
+
+// writeAffinityBinding 写绑定；Expect 非空时做比较写入，返回是否写入。
+func writeAffinityBinding(cacheKey string, w affinityBindingWrite) (bool, error) {
+	cache := getChannelAffinityCache()
+	if common.RedisEnabled && common.RDB != nil {
+		if w.Expect == nil {
+			return true, cache.SetWithTTL(cacheKey, w.Value, w.TTL)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), affinityFallbackReadTimeout)
+		defer cancel()
+		ms := w.TTL.Milliseconds()
+		if ms <= 0 {
+			ms = 1
+		}
+		n, err := common.RDB.Eval(ctx, compareAndSetAffinityScript, []string{cache.FullKey(cacheKey)},
+			strconv.Itoa(*w.Expect), strconv.Itoa(w.Value), ms).Int()
+		return n == 1, err
+	}
+	affinityBindingWriteMu.Lock()
+	defer affinityBindingWriteMu.Unlock()
+	if w.Expect != nil {
+		current, found, err := cache.Get(cacheKey)
+		if err != nil || !found || current != *w.Expect {
+			return false, err
+		}
+	}
+	return true, cache.SetWithTTL(cacheKey, w.Value, w.TTL)
 }
