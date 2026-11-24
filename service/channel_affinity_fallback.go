@@ -20,10 +20,12 @@ import (
 //   - 绑定 TTL 取普通 TTL 与剩余期限的较小值，普通 TTL 较短时也不会被一次次续过期限。
 
 const (
-	// 绑定值 = 渠道 ID + 期限（Unix 毫秒）× 系数（约 1.8e18，在 int64 内）；没有期限的旧值就是渠道 ID，读写兼容。渠道 ID 须小于系数。
+	// 降级绑定值 = -(渠道 ID + 期限 Unix 毫秒 × 系数)，约 -1.8e18，在 int64 内；用负数标记新格式，
+	// 普通绑定仍是正的渠道 ID，取值范围不受影响。渠道 ID 不小于系数时不做降级（生产最大 289）。
 	affinityDeadlineFactor = 1_000_000
-	// 降级期限剩得比这还少就不再写绑定，交给下一请求按优先级选。
-	minFallbackBindingTTL = 100 * time.Millisecond
+	// 降级期限剩得比这还少就不再写绑定，交给下一请求按优先级选。要大于缓存写超时（cachex 默认 2 秒）：
+	// 通过检查的写入在期限前就完成或超时，不会在期限后才落下、盖掉并发请求刚写回的主渠道绑定。
+	minFallbackBindingTTL = 3 * time.Second
 	// 降级相关的冷却读取单独计时：收尾时请求可能已断开，不能用请求 context。
 	affinityFallbackReadTimeout = 200 * time.Millisecond
 
@@ -36,8 +38,9 @@ type affinityCoolingCandidate struct {
 	ModelName string
 }
 
-// affinityBindingSnapshot 选路时读到的绑定：渠道与降级期限（零值表示普通绑定）。
+// affinityBindingSnapshot 选路时读到的绑定：缓存键、渠道与降级期限（零值表示普通绑定）。
 type affinityBindingSnapshot struct {
+	CacheKey  string
 	ChannelID int
 	Deadline  time.Time
 }
@@ -46,14 +49,15 @@ func encodeAffinityValue(channelID int, deadline time.Time) int {
 	if deadline.IsZero() || channelID <= 0 || channelID >= affinityDeadlineFactor {
 		return channelID
 	}
-	return channelID + int(deadline.UnixMilli())*affinityDeadlineFactor
+	return -(channelID + int(deadline.UnixMilli())*affinityDeadlineFactor)
 }
 
 func decodeAffinityValue(value int) (int, time.Time) {
-	if value < affinityDeadlineFactor {
+	if value >= 0 {
 		return value, time.Time{}
 	}
-	return value % affinityDeadlineFactor, time.UnixMilli(int64(value / affinityDeadlineFactor))
+	v := -value
+	return v % affinityDeadlineFactor, time.UnixMilli(int64(v / affinityDeadlineFactor))
 }
 
 // affinityChannelPriority 取渠道优先级；测试里替换。
@@ -172,15 +176,15 @@ func newFallbackDeadline(c *gin.Context, boundChannelID int, now time.Time) (tim
 }
 
 // affinityBindingValue 写绑定前决定写什么、写多久；write=false 表示这次不写（不删现有绑定，免得误删并发请求刚写的新绑定）。
-func affinityBindingValue(c *gin.Context, boundChannelID int, fullTTL time.Duration) (value int, ttl time.Duration, write bool) {
-	if c == nil || boundChannelID <= 0 || !operation_setting.IsSoftFailureCooldownEnabled() {
+func affinityBindingValue(c *gin.Context, cacheKey string, boundChannelID int, fullTTL time.Duration) (value int, ttl time.Duration, write bool) {
+	if c == nil || boundChannelID <= 0 || boundChannelID >= affinityDeadlineFactor || !operation_setting.IsSoftFailureCooldownEnabled() {
 		return boundChannelID, fullTTL, true
 	}
 	now := time.Now()
 	deadline, fallback := newFallbackDeadline(c, boundChannelID, now)
 	if !fallback {
-		// 本请求是靠一条降级绑定选到这个渠道的：续绑沿用同一期限。
-		if snapshot, ok := getAffinityBindingSnapshot(c); ok && !snapshot.Deadline.IsZero() && snapshot.ChannelID == boundChannelID {
+		// 本请求是靠同一个键上的降级绑定选到这个渠道的：续绑沿用同一期限。
+		if snapshot, ok := getAffinityBindingSnapshot(c); ok && !snapshot.Deadline.IsZero() && snapshot.CacheKey == cacheKey && snapshot.ChannelID == boundChannelID {
 			deadline, fallback = snapshot.Deadline, true
 		}
 	}

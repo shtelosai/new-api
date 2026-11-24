@@ -308,7 +308,8 @@ func TestResponsesStreamClientDisconnectAfterEndKeepsRules(t *testing.T) {
 		body := `data: {"type":"response.output_text.delta","delta":"好"}` + "\n\n" + `data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}` + "\n\n"
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 	}))
-	operation_setting.GetChannelHealthSetting().SoftFailureCooldownSeconds = 1
+	// 降级绑定剩不到 3 秒就不再写（见 service/channel_affinity_fallback.go），冷却要长过它才能验证绑定。
+	operation_setting.GetChannelHealthSetting().SoftFailureCooldownSeconds = 4
 	send := func(session string) []string {
 		hosts = nil
 		ctx, cancel := context.WithCancel(context.Background())
@@ -329,7 +330,7 @@ func TestResponsesStreamClientDisconnectAfterEndKeepsRules(t *testing.T) {
 	bound := responsesAffinityChannel(t, name, "stay-on-b")
 	assert.Equal(t, channels[1].Id, bound, "换渠道成功后会话粘到新渠道，读完即断开也要记上")
 	broken = false
-	time.Sleep(1100 * time.Millisecond)
+	time.Sleep(4100 * time.Millisecond)
 	assert.Equal(t, []string{"channel-9700.test"}, send("probe-stream"), "冷却到期放一个请求试探")
 	assert.Equal(t, []string{"channel-9700.test"}, send("new-stream"), "试探成功后新会话回到最高优先级")
 	// 降级绑定只保留到主渠道冷却结束（P-000133/P-000135），之后这个会话也回到最高优先级。

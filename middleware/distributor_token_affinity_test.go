@@ -489,7 +489,7 @@ func TestDistributeClaudeWithoutCandidatesDoesNotSetRetryAfter(t *testing.T) {
 // 冷却期内同一会话再来仍走低优先级（第二次成功不能把绑定续成完整 TTL）；冷却结束后回到高优先级。
 func TestDistributeCoolingFallbackAffinityReturnsToPrimaryAfterCooldown(t *testing.T) {
 	setupDistributorTokenAffinityDB(t)
-	setupDistributorSoftCooldown(t, true, 1)
+	setupDistributorSoftCooldown(t, true, 4)
 	modelName := "gpt-5"
 	affinityKey := fmt.Sprintf("responses-fallback-return-%d", time.Now().UnixNano())
 	seedDistributorChannel(t, 4261, modelName, int64(10))
@@ -504,6 +504,6 @@ func TestDistributeCoolingFallbackAffinityReturnsToPrimaryAfterCooldown(t *testi
 
 	require.Eventually(t, func() bool {
 		return requestDistributedChannel(t, 0, "default", affinityKey, http.StatusOK) == 4261
-	}, 4*time.Second, 100*time.Millisecond, "主渠道冷却结束后，这个会话回到主渠道")
+	}, 7*time.Second, 100*time.Millisecond, "主渠道冷却结束后，这个会话回到主渠道")
 	assertAffinityStillPointsTo(t, modelName, "default", affinityKey, 4261)
 }
