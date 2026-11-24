@@ -667,11 +667,14 @@ func deleteCurrentChannelAffinityCache(c *gin.Context, resetSkipRetry bool) bool
 	}
 
 	cache := getChannelAffinityCache()
+	unlock := lockAffinityBindingForMemory() // 与降级比较写入共用一把锁（内存缓存下）
 	deleted, err := cache.DeleteMany([]string{cacheKey})
+	unlock()
 	if err != nil {
 		common.SysError(fmt.Sprintf("channel affinity cache delete current failed: err=%v", err))
 		return false
 	}
+	markAffinityBindingDeleted(c)
 	if resetSkipRetry {
 		c.Set(ginKeyChannelAffinitySkipRetry, false)
 	}

@@ -34,6 +34,7 @@ const (
 
 	ginKeyAffinityCoolingCandidates = "channel_affinity_cooling_candidates"
 	ginKeyAffinityBindingSnapshot   = "channel_affinity_binding_snapshot"
+	ginKeyAffinityBindingDeleted    = "channel_affinity_binding_deleted"
 )
 
 type affinityCoolingCandidate struct {
@@ -179,11 +180,32 @@ func newFallbackDeadline(c *gin.Context, boundChannelID int, now time.Time) (tim
 	return deadline, found
 }
 
-// affinityBindingWrite 一次绑定写入：写什么、写多久；Expect 非空时只在当前值仍等于它时才写（续绑用的比较写入）。
+// affinityBindingWrite 一次绑定写入：写什么、写多久；Conditional 时只在绑定仍是本请求看到的样子才写：
+// ExpectAbsent=true 要求当时没有绑定（没读到或本请求已删掉），否则要求当前值等于 Expect。
 type affinityBindingWrite struct {
-	Value  int
-	TTL    time.Duration
-	Expect *int
+	Value        int
+	TTL          time.Duration
+	Conditional  bool
+	ExpectAbsent bool
+	Expect       int
+}
+
+// markAffinityBindingDeleted 本请求删掉了当前键的绑定（如亲和渠道在冷却），之后的降级写入按「没有绑定」做比较。
+func markAffinityBindingDeleted(c *gin.Context) {
+	if c != nil {
+		c.Set(ginKeyAffinityBindingDeleted, true)
+	}
+}
+
+// expectedAffinityBinding 本请求看到的绑定：读到过且没删就是那个原始值，否则是「没有绑定」。
+func expectedAffinityBinding(c *gin.Context, cacheKey string) (absent bool, raw int) {
+	if c != nil && c.GetBool(ginKeyAffinityBindingDeleted) {
+		return true, 0
+	}
+	if snapshot, ok := getAffinityBindingSnapshot(c); ok && snapshot.CacheKey == cacheKey {
+		return false, snapshot.RawValue
+	}
+	return true, 0
 }
 
 // affinityBindingValue 写绑定前决定写什么、写多久；write=false 表示这次不写（不删现有绑定，免得误删并发请求刚写的新绑定）。
@@ -193,15 +215,11 @@ func affinityBindingValue(c *gin.Context, cacheKey string, boundChannelID int, f
 		return plain, true
 	}
 	now := time.Now()
-	var expect *int
 	deadline, fallback := newFallbackDeadline(c, boundChannelID, now)
 	if !fallback {
-		// 本请求是靠同一个键上的降级绑定选到这个渠道的：续绑沿用同一期限，并且只在绑定仍是读到的那一条时才续，
-		// 免得并发请求已经写回主渠道（如提前试探恢复）后，被这条备用请求盖回去。
+		// 本请求是靠同一个键上的降级绑定选到这个渠道的：续绑沿用同一期限。
 		if snapshot, ok := getAffinityBindingSnapshot(c); ok && !snapshot.Deadline.IsZero() && snapshot.CacheKey == cacheKey && snapshot.ChannelID == boundChannelID {
 			deadline, fallback = snapshot.Deadline, true
-			raw := snapshot.RawValue
-			expect = &raw
 		}
 	}
 	if !fallback {
@@ -216,24 +234,40 @@ func affinityBindingValue(c *gin.Context, cacheKey string, boundChannelID int, f
 	if remaining < fullTTL {
 		ttl = remaining
 	}
-	return affinityBindingWrite{Value: encodeAffinityValue(boundChannelID, deadline), TTL: ttl, Expect: expect}, true
+	// 降级写入（首写与续绑）都只在绑定仍是本请求看到的样子时才写：并发请求已经写回主渠道（如提前试探恢复）就不盖回去。
+	absent, raw := expectedAffinityBinding(c, cacheKey)
+	return affinityBindingWrite{Value: encodeAffinityValue(boundChannelID, deadline), TTL: ttl, Conditional: true, ExpectAbsent: absent, Expect: raw}, true
 }
 
-// 比较写入：当前值仍等于读到的那条才写，Redis 下一步完成。
-const compareAndSetAffinityScript = `if redis.call('GET', KEYS[1]) == ARGV[1] then
+// 比较写入：ARGV[1] 为空表示要求键不存在，否则要求当前值等于它；Redis 下一步完成，晚到的命令也按执行时的值判断。
+const compareAndSetAffinityScript = `local current = redis.call('GET', KEYS[1])
+if (ARGV[1] == '' and not current) or (ARGV[1] ~= '' and current == ARGV[1]) then
   redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
   return 1
 end
 return 0`
 
-// 内存缓存（单实例）下，所有绑定写入都过这把锁，比较写入才不会和普通写入交错。
+// 内存缓存（单实例）下，绑定的写入与删除都过这把锁，比较写入才不会和普通写入、删绑交错。
 var affinityBindingWriteMu sync.Mutex
 
-// writeAffinityBinding 写绑定；Expect 非空时做比较写入，返回是否写入。
+func affinityBindingUsesRedis() bool {
+	return common.RedisEnabled && common.RDB != nil
+}
+
+// lockAffinityBindingForMemory 内存缓存下拿锁，返回解锁函数；Redis 下不需要（比较写入在脚本里原子完成）。
+func lockAffinityBindingForMemory() func() {
+	if affinityBindingUsesRedis() {
+		return func() {}
+	}
+	affinityBindingWriteMu.Lock()
+	return affinityBindingWriteMu.Unlock
+}
+
+// writeAffinityBinding 写绑定；Conditional 时做比较写入，返回是否写入。
 func writeAffinityBinding(cacheKey string, w affinityBindingWrite) (bool, error) {
 	cache := getChannelAffinityCache()
-	if common.RedisEnabled && common.RDB != nil {
-		if w.Expect == nil {
+	if affinityBindingUsesRedis() {
+		if !w.Conditional {
 			return true, cache.SetWithTTL(cacheKey, w.Value, w.TTL)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), affinityFallbackReadTimeout)
@@ -242,16 +276,22 @@ func writeAffinityBinding(cacheKey string, w affinityBindingWrite) (bool, error)
 		if ms <= 0 {
 			ms = 1
 		}
+		expect := ""
+		if !w.ExpectAbsent {
+			expect = strconv.Itoa(w.Expect)
+		}
 		n, err := common.RDB.Eval(ctx, compareAndSetAffinityScript, []string{cache.FullKey(cacheKey)},
-			strconv.Itoa(*w.Expect), strconv.Itoa(w.Value), ms).Int()
+			expect, strconv.Itoa(w.Value), ms).Int()
 		return n == 1, err
 	}
-	affinityBindingWriteMu.Lock()
-	defer affinityBindingWriteMu.Unlock()
-	if w.Expect != nil {
+	defer lockAffinityBindingForMemory()()
+	if w.Conditional {
 		current, found, err := cache.Get(cacheKey)
-		if err != nil || !found || current != *w.Expect {
+		if err != nil {
 			return false, err
+		}
+		if w.ExpectAbsent && found || !w.ExpectAbsent && (!found || current != w.Expect) {
+			return false, nil
 		}
 	}
 	return true, cache.SetWithTTL(cacheKey, w.Value, w.TTL)

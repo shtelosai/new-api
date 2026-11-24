@@ -100,7 +100,7 @@ func TestFallbackAffinityCoversChannelThatFailedInThisRequest(t *testing.T) {
 	w, ok := affinityBindingValue(c, "k", backup, time.Hour)
 	require.True(t, ok)
 	assert.InDelta(t, 60, w.TTL.Seconds(), 2)
-	assert.Nil(t, w.Expect, "新的降级绑定不做比较写入")
+	assert.True(t, w.Conditional && w.ExpectAbsent, "新的降级绑定：本请求没读到绑定，要求写入时仍没有绑定")
 	id, deadline := decodeAffinityValue(w.Value)
 	assert.Equal(t, backup, id)
 	assert.InDelta(t, 60, time.Until(deadline).Seconds(), 2)
@@ -168,14 +168,15 @@ func TestFallbackRenewalNeverPassesDeadlineWithShortNormalTTL(t *testing.T) {
 	setupChannelSoftCooldownTest(t, true, 60)
 	c := newTworkSessionAffinityContext("/v1/responses", "m", "s")
 	deadline := time.UnixMilli(time.Now().Add(5 * time.Second).UnixMilli())
-	setAffinityBindingSnapshot(c, affinityBindingSnapshot{CacheKey: "k", ChannelID: 2, Deadline: deadline})
+	raw := encodeAffinityValue(2, deadline)
+	setAffinityBindingSnapshot(c, affinityBindingSnapshot{CacheKey: "k", RawValue: raw, ChannelID: 2, Deadline: deadline})
 
 	w, ok := affinityBindingValue(c, "k", 2, 10*time.Second)
 	require.True(t, ok)
 	assert.LessOrEqual(t, w.TTL, time.Until(deadline)+time.Millisecond)
 	_, kept := decodeAffinityValue(w.Value)
 	assert.True(t, kept.Equal(deadline), "续绑沿用原期限")
-	require.NotNil(t, w.Expect, "续绑要比较写入")
+	assert.True(t, w.Conditional && !w.ExpectAbsent && w.Expect == raw, "续绑要求当前值仍是读到的那条")
 
 	w, ok = affinityBindingValue(c, "k", 2, 2*time.Second)
 	require.True(t, ok)
@@ -308,6 +309,75 @@ func TestPeekCooldownTreatsExpiredAsAvailableWithoutTouchingProbe(t *testing.T) 
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.True(t, entry.ExpiresAt.Equal(past), "只读，不改记录")
+}
+
+// 首次降级：本请求读到冷却、算出备用绑定期间，并发请求已经恢复主渠道并写回绑定——首写也不能盖回去。
+func TestFirstFallbackWriteDoesNotOverwritePrimaryRestoredMeanwhile(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, backend := range []string{"memory", "redis"} {
+		t.Run(backend, func(t *testing.T) {
+			setupChannelSoftCooldownTest(t, true, 60)
+			if backend == "redis" {
+				useMiniRedisForAffinity(t)
+			}
+			const primary, backup = 93061, 93062
+			model := uniqueFallbackModel("first-" + backend)
+			withAffinityPriorities(t, map[int]int64{primary: 100, backup: 90})
+			cleanupChannelSoftCooldownKey(t, primary, model)
+			session := fmt.Sprintf("s-%s-%d", backend, time.Now().UnixNano())
+			RecordChannelSoftCooldown(nil, primary, model, 502, "server_error")
+
+			slow := newTworkSessionAffinityContext("/v1/responses", model, session)
+			_, found := GetPreferredChannelByAffinity(slow, model, "default")
+			require.False(t, found)
+			recordAffinityCoolingCandidate(slow, primary, model)
+
+			fast := newTworkSessionAffinityContext("/v1/responses", model, session)
+			_, _ = GetPreferredChannelByAffinity(fast, model, "default")
+			RecordChannelAffinity(fast, primary) // 主渠道已恢复、并发请求写回
+			t.Cleanup(func() { ClearCurrentChannelAffinityCache(fast) })
+
+			RecordChannelAffinity(slow, backup)
+			id, found := GetPreferredChannelByAffinity(newTworkSessionAffinityContext("/v1/responses", model, session), model, "default")
+			require.True(t, found)
+			assert.Equal(t, primary, id)
+		})
+	}
+}
+
+// 续绑与删绑交错：续绑读到旧值后，别的请求删掉了绑定（如亲和渠道在冷却）——续绑不能把它重建回来。
+func TestFallbackRenewalDoesNotRecreateBindingDeletedMeanwhile(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, backend := range []string{"memory", "redis"} {
+		t.Run(backend, func(t *testing.T) {
+			setupChannelSoftCooldownTest(t, true, 60)
+			if backend == "redis" {
+				useMiniRedisForAffinity(t)
+			}
+			const backup = 93072
+			model := uniqueFallbackModel("del-" + backend)
+			withAffinityPriorities(t, map[int]int64{backup: 90})
+			session := fmt.Sprintf("s-%s-%d", backend, time.Now().UnixNano())
+
+			seed := newTworkSessionAffinityContext("/v1/responses", model, session)
+			_, _ = GetPreferredChannelByAffinity(seed, model, "default")
+			_, err := writeAffinityBinding(getChannelAffinityMetaKeyForTest(seed), affinityBindingWrite{Value: encodeAffinityValue(backup, time.Now().Add(40*time.Second)), TTL: time.Minute})
+			require.NoError(t, err)
+
+			slow := newTworkSessionAffinityContext("/v1/responses", model, session)
+			id, found := GetPreferredChannelByAffinity(slow, model, "default")
+			require.True(t, found)
+			require.Equal(t, backup, id)
+
+			other := newTworkSessionAffinityContext("/v1/responses", model, session)
+			_, _ = GetPreferredChannelByAffinity(other, model, "default")
+			require.True(t, DeleteCurrentChannelAffinityBinding(other))
+
+			RecordChannelAffinity(slow, backup)
+			_, found = GetPreferredChannelByAffinity(newTworkSessionAffinityContext("/v1/responses", model, session), model, "default")
+			assert.False(t, found, "已删的绑定不能被续绑重建")
+		})
+	}
 }
 
 // useMiniRedisForAffinity 让亲和与冷却缓存改走一个内存 Redis（缓存在首次使用时绑定客户端，所以要重建）。
