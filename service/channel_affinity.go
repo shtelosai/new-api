@@ -610,12 +610,18 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		})
 
 		cache := getChannelAffinityCache()
-		channelID, found, err := cache.Get(cacheKeySuffix)
+		value, found, err := cache.Get(cacheKeySuffix)
 		if err != nil {
 			common.SysError(fmt.Sprintf("channel affinity cache get failed: key=%s, err=%v", cacheKeyFull, err))
 			return 0, false
 		}
 		if found {
+			channelID, deadline := decodeAffinityValue(value)
+			if !deadline.IsZero() && !time.Now().Before(deadline) {
+				// 降级绑定过了期限：当没有绑定，重新按优先级选（见 channel_affinity_fallback.go）。
+				return 0, false
+			}
+			setAffinityBindingSnapshot(c, affinityBindingSnapshot{ChannelID: channelID, Deadline: deadline})
 			return channelID, true
 		}
 		return 0, false
@@ -746,14 +752,13 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 		ttlSeconds = 3600
 	}
 	// 因高优先级渠道冷却才落到这里的降级绑定，只保留到它恢复为止（见 channel_affinity_fallback.go）。
-	ttl, bind := affinityBindingTTL(c, cacheKey, channelID, time.Duration(ttlSeconds)*time.Second)
-	cache := getChannelAffinityCache()
-	if !bind {
-		// 降级期限已到或高优先级渠道已恢复：不续绑，下一请求重新按优先级选。
-		_, _ = cache.DeleteMany([]string{cacheKey})
+	value, ttl, write := affinityBindingValue(c, channelID, time.Duration(ttlSeconds)*time.Second)
+	if !write {
+		// 降级期限已到或高优先级渠道已恢复：不续绑，也不删（可能是并发请求刚写的新绑定）。
 		return
 	}
-	if err := cache.SetWithTTL(cacheKey, channelID, ttl); err != nil {
+	cache := getChannelAffinityCache()
+	if err := cache.SetWithTTL(cacheKey, value, ttl); err != nil {
 		common.SysError(fmt.Sprintf("channel affinity cache set failed: key=%s, err=%v", cacheKey, err))
 	}
 }

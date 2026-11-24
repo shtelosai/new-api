@@ -25,14 +25,20 @@ func uniqueFallbackModel(prefix string) string {
 	return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
 }
 
-func fallbackKey(t *testing.T, name string) string {
-	key := "fallback-test:" + name
-	t.Cleanup(func() { _, _ = getChannelAffinityFallbackCache().DeleteMany([]string{key}) })
-	return key
+func TestAffinityValueEncodingKeepsLegacyValues(t *testing.T) {
+	id, deadline := decodeAffinityValue(228)
+	assert.Equal(t, 228, id)
+	assert.True(t, deadline.IsZero(), "旧绑定值就是渠道 ID")
+
+	at := time.UnixMilli(1795500000123)
+	id, deadline = decodeAffinityValue(encodeAffinityValue(228, at))
+	assert.Equal(t, 228, id)
+	assert.True(t, deadline.Equal(at))
+	assert.Equal(t, 228, encodeAffinityValue(228, time.Time{}))
 }
 
 // P-000133：主渠道 214 被别人的失败冷却，会话改走 228；冷却期内一直留在 228（含第二次直接命中 228 成功），
-// 冷却结束后绑定到期，重新按优先级选回 214。
+// 冷却结束后绑定失效，重新按优先级选回 214。
 func TestFallbackAffinityLastsOnlyUntilPrimaryRecoversEvenAcrossRepeatedSuccess(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	setupChannelSoftCooldownTest(t, true, 1)
@@ -47,12 +53,9 @@ func TestFallbackAffinityLastsOnlyUntilPrimaryRecoversEvenAcrossRepeatedSuccess(
 	_, _ = GetPreferredChannelByAffinity(first, model, "default")
 	recordAffinityCoolingCandidate(first, primary, model) // 选路跳过冷却中的主渠道
 	RecordChannelAffinity(first, backup)
-	t.Cleanup(func() {
-		ClearCurrentChannelAffinityCache(first)
-		_, _ = getChannelAffinityFallbackCache().DeleteMany([]string{getChannelAffinityMetaKey(first)})
-	})
+	t.Cleanup(func() { ClearCurrentChannelAffinityCache(first) })
 
-	// 第二个请求直接命中 228 成功：没有任何冷却候选信息，也不能把绑定续成完整 TTL。
+	// 第二个请求直接命中 228 成功：没有任何冷却候选信息，也不能把绑定续过期限。
 	second := newTworkSessionAffinityContext("/v1/responses", model, session)
 	channelID, found := GetPreferredChannelByAffinity(second, model, "default")
 	require.True(t, found)
@@ -60,14 +63,13 @@ func TestFallbackAffinityLastsOnlyUntilPrimaryRecoversEvenAcrossRepeatedSuccess(
 	RecordChannelAffinity(second, backup)
 
 	require.Eventually(t, func() bool {
-		_, found := GetPreferredChannelByAffinity(newTworkSessionAffinityContext("/v1/responses", model, session), model, "default")
-		return !found
-	}, 3*time.Second, 50*time.Millisecond, "主渠道冷却结束后降级绑定到期，重新按优先级选")
-}
-
-func getChannelAffinityMetaKey(c *gin.Context) string {
-	key, _, _ := getChannelAffinityContext(c)
-	return key
+		c := newTworkSessionAffinityContext("/v1/responses", model, session)
+		if id, found := GetPreferredChannelByAffinity(c, model, "default"); found {
+			RecordChannelAffinity(c, id) // 期间不断有请求命中备用并续绑
+			return false
+		}
+		return true
+	}, 4*time.Second, 50*time.Millisecond, "主渠道冷却结束后降级绑定失效，重新按优先级选")
 }
 
 // P-000135：本请求在 269 上失败被冷却，换到 216 成功；冷却由本请求写入，按同一模型名查。
@@ -83,9 +85,12 @@ func TestFallbackAffinityCoversChannelThatFailedInThisRequest(t *testing.T) {
 	RecordChannelFailureCooldown(c, primary, model, 500, "server_error")
 	require.Equal(t, []affinityCoolingCandidate{{ChannelID: primary, ModelName: model}}, affinityCoolingCandidates(c))
 
-	ttl, bind := affinityBindingTTL(c, fallbackKey(t, model), backup, time.Hour)
-	require.True(t, bind)
+	value, ttl, write := affinityBindingValue(c, backup, time.Hour)
+	require.True(t, write)
 	assert.InDelta(t, 60, ttl.Seconds(), 2)
+	id, deadline := decodeAffinityValue(value)
+	assert.Equal(t, backup, id)
+	assert.InDelta(t, 60, time.Until(deadline).Seconds(), 2)
 }
 
 // 读完即断开：收尾时请求 context 已取消，仍要算出降级期限（Redis 下用请求 context 会直接读失败）。
@@ -103,21 +108,71 @@ func TestFallbackAffinityWorksAfterClientDisconnected(t *testing.T) {
 	cancel()
 	c.Request = c.Request.WithContext(ctx)
 	recordAffinityCoolingCandidate(c, primary, model)
-	ttl, bind := affinityBindingTTL(c, fallbackKey(t, model), backup, time.Hour)
-	require.True(t, bind)
+	_, ttl, write := affinityBindingValue(c, backup, time.Hour)
+	require.True(t, write)
 	assert.InDelta(t, 60, ttl.Seconds(), 2)
 }
 
-// 高优先级渠道本请求里冷却过、收尾时已被并发试探放开：不绑，下一请求就回去。
-func TestFallbackAffinityExpiresImmediatelyWhenPrimaryAlreadyRecovered(t *testing.T) {
+// 高优先级渠道本请求里冷却过、收尾时已被并发试探放开：不写，下一请求就回去。
+func TestFallbackAffinitySkipsWriteWhenPrimaryAlreadyRecovered(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	setupChannelSoftCooldownTest(t, true, 60)
 	const primary, backup = 93031, 93032
 	withAffinityPriorities(t, map[int]int64{primary: 100, backup: 90})
 	c := newTworkSessionAffinityContext("/v1/responses", "m-recovered", "s")
 	recordAffinityCoolingCandidate(c, primary, "m-recovered") // 冷却记录已被删
-	_, bind := affinityBindingTTL(c, fallbackKey(t, "recovered"), backup, time.Hour)
-	assert.False(t, bind)
+	_, _, write := affinityBindingValue(c, backup, time.Hour)
+	assert.False(t, write)
+}
+
+// 跨过期限的备用请求：选路时读到的降级期限已过，收尾不再写，也不删掉并发请求刚写的主渠道绑定。
+func TestStaleFallbackRequestDoesNotOverwriteNewBinding(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setupChannelSoftCooldownTest(t, true, 60)
+	const primary, backup = 93041, 93042
+	model := uniqueFallbackModel("stale")
+	withAffinityPriorities(t, map[int]int64{primary: 100, backup: 90})
+	session := fmt.Sprintf("s-%d", time.Now().UnixNano())
+
+	stale := newTworkSessionAffinityContext("/v1/responses", model, session)
+	_, _ = GetPreferredChannelByAffinity(stale, model, "default")
+	setAffinityBindingSnapshot(stale, affinityBindingSnapshot{ChannelID: backup, Deadline: time.Now().Add(-time.Second)})
+
+	fresh := newTworkSessionAffinityContext("/v1/responses", model, session)
+	_, _ = GetPreferredChannelByAffinity(fresh, model, "default")
+	RecordChannelAffinity(fresh, primary) // 并发请求已回到主渠道
+	t.Cleanup(func() { ClearCurrentChannelAffinityCache(fresh) })
+
+	RecordChannelAffinity(stale, backup) // 旧的备用流此刻才结束
+	id, found := GetPreferredChannelByAffinity(newTworkSessionAffinityContext("/v1/responses", model, session), model, "default")
+	require.True(t, found)
+	assert.Equal(t, primary, id)
+}
+
+// 普通 TTL 比剩余期限短：每次续绑只按普通 TTL，但期限跟着值走，续多少次也不超过它。
+func TestFallbackRenewalNeverPassesDeadlineWithShortNormalTTL(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setupChannelSoftCooldownTest(t, true, 60)
+	c := newTworkSessionAffinityContext("/v1/responses", "m", "s")
+	deadline := time.UnixMilli(time.Now().Add(5 * time.Second).UnixMilli())
+	setAffinityBindingSnapshot(c, affinityBindingSnapshot{ChannelID: 2, Deadline: deadline})
+
+	value, ttl, write := affinityBindingValue(c, 2, 10*time.Second)
+	require.True(t, write)
+	assert.LessOrEqual(t, ttl, time.Until(deadline)+time.Millisecond)
+	_, kept := decodeAffinityValue(value)
+	assert.True(t, kept.Equal(deadline), "续绑沿用原期限")
+
+	value, ttl, write = affinityBindingValue(c, 2, 2*time.Second)
+	require.True(t, write)
+	assert.Equal(t, 2*time.Second, ttl, "普通 TTL 更短就按普通 TTL")
+	_, kept = decodeAffinityValue(value)
+	assert.True(t, kept.Equal(deadline))
+
+	// 选路读到的是别的渠道（本请求换了渠道成功）：不沿用那个期限。
+	value, ttl, _ = affinityBindingValue(c, 3, time.Hour)
+	assert.Equal(t, 3, value)
+	assert.Equal(t, time.Hour, ttl)
 }
 
 func TestFallbackAffinityKeepsFullTTLWhenNotADowngrade(t *testing.T) {
@@ -131,43 +186,14 @@ func TestFallbackAffinityKeepsFullTTLWhenNotADowngrade(t *testing.T) {
 	recordAffinityCoolingCandidate(c, cooled, model)
 
 	withAffinityPriorities(t, map[int]int64{cooled: 90, bound: 100})
-	ttl, bind := affinityBindingTTL(c, fallbackKey(t, model+"a"), bound, time.Hour)
-	assert.True(t, bind)
+	value, ttl, write := affinityBindingValue(c, bound, time.Hour)
+	assert.True(t, write)
+	assert.Equal(t, bound, value)
 	assert.Equal(t, time.Hour, ttl, "落到的渠道优先级更高，不算降级")
 	withAffinityPriorities(t, map[int]int64{cooled: 100, bound: 100})
-	ttl, _ = affinityBindingTTL(c, fallbackKey(t, model+"b"), bound, time.Hour)
+	value, ttl, _ = affinityBindingValue(c, bound, time.Hour)
+	assert.Equal(t, bound, value)
 	assert.Equal(t, time.Hour, ttl, "同优先级不算降级")
-}
-
-// 回到主渠道（或换到别的渠道）后清掉降级记录，恢复完整 TTL。
-func TestFallbackRecordClearedWhenBoundElsewhere(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	setupChannelSoftCooldownTest(t, true, 60)
-	key := fallbackKey(t, uniqueFallbackModel("back"))
-	until := time.Now().Add(30 * time.Second)
-	require.NoError(t, getChannelAffinityFallbackCache().SetWithTTL(key, channelAffinityFallbackEntry{ChannelID: 2, UntilMs: until.UnixMilli()}, time.Minute))
-	c := newTworkSessionAffinityContext("/v1/responses", "m", "s")
-
-	ttl, bind := affinityBindingTTL(c, key, 2, time.Hour)
-	require.True(t, bind)
-	assert.InDelta(t, 30, ttl.Seconds(), 2, "同一备用渠道续绑沿用原期限")
-	ttl, bind = affinityBindingTTL(c, key, 1, time.Hour)
-	assert.True(t, bind)
-	assert.Equal(t, time.Hour, ttl, "绑到主渠道恢复完整 TTL")
-	_, found, err := getChannelAffinityFallbackCache().Get(key)
-	require.NoError(t, err)
-	assert.False(t, found, "降级记录已清")
-}
-
-// 期限已过（续绑时剩不到 100 毫秒）：不再续绑，否则会被当成普通绑定续满完整 TTL。
-func TestFallbackAffinityStopsBindingOncePastDeadline(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	setupChannelSoftCooldownTest(t, true, 60)
-	key := fallbackKey(t, uniqueFallbackModel("past"))
-	require.NoError(t, getChannelAffinityFallbackCache().SetWithTTL(key, channelAffinityFallbackEntry{ChannelID: 2, UntilMs: time.Now().Add(-time.Millisecond).UnixMilli()}, time.Minute))
-	c := newTworkSessionAffinityContext("/v1/responses", "m", "s")
-	_, bind := affinityBindingTTL(c, key, 2, time.Hour)
-	assert.False(t, bind)
 }
 
 func TestFallbackAffinityDisabledWithSoftCooldownOff(t *testing.T) {
@@ -176,8 +202,9 @@ func TestFallbackAffinityDisabledWithSoftCooldownOff(t *testing.T) {
 	withAffinityPriorities(t, map[int]int64{1: 100, 2: 90})
 	c := newTworkSessionAffinityContext("/v1/responses", "m", "s")
 	recordAffinityCoolingCandidate(c, 1, "m")
-	ttl, bind := affinityBindingTTL(c, "k-off", 2, time.Hour)
-	assert.True(t, bind)
+	value, ttl, write := affinityBindingValue(c, 2, time.Hour)
+	assert.True(t, write)
+	assert.Equal(t, 2, value)
 	assert.Equal(t, time.Hour, ttl)
 }
 
