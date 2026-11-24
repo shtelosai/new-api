@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
-	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/types"
 
@@ -86,29 +86,20 @@ func TestCacheKeepaliveRequiresSessionAndNoTurn(t *testing.T) {
 	require.True(t, common.ParseTworkUsageHeaders(h).CacheReadFree())
 	h.Set("X-Twork-Turn", keepaliveSession)
 	assert.False(t, common.ParseTworkUsageHeaders(h).CacheReadFree(), "带回合号的是正常回复，不按续期算")
+	h.Set("X-Twork-Turn", "not-a-hash")
+	assert.False(t, common.ParseTworkUsageHeaders(h).CacheReadFree(), "带了不合法的回合号也不按续期算")
 	h.Del("X-Twork-Turn")
 	h.Set("X-Twork-Session", "not-a-hash")
 	assert.False(t, common.ParseTworkUsageHeaders(h).CacheReadFree(), "会话号不合法不免")
 }
 
-// 分档计费：表达式单独给缓存读取定价、或不定价（折进输入）两种都要免掉；档位仍按原上下文长度。
-func TestCacheKeepaliveTieredTokensDropCacheRead(t *testing.T) {
-	claude := &dto.Usage{UsageSemantic: "anthropic", PromptTokens: 4, CompletionTokens: 1, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 26000}}
-	for _, expr := range []string{"p * 2 + c * 10 + cr * 0.2", "p * 2 + c * 10"} {
-		used := billingexpr.UsedVars(expr)
-		original := BuildTieredTokenParams(claude, true, used)
-		free := cacheReadFreeTieredTokens(claude, true, used, original)
-		assert.Equal(t, float64(4), free.P, expr)
-		assert.Equal(t, float64(0), free.CR, expr)
-		assert.Equal(t, original.Len, free.Len, expr)
-	}
-	openai := &dto.Usage{PromptTokens: 26004, CompletionTokens: 1, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 26000}}
-	for _, expr := range []string{"p * 2 + c * 10 + cr * 0.2", "p * 2 + c * 10"} {
-		used := billingexpr.UsedVars(expr)
-		original := BuildTieredTokenParams(openai, false, used)
-		free := cacheReadFreeTieredTokens(openai, false, used, original)
-		assert.Equal(t, float64(4), free.P, expr)
-		assert.Equal(t, float64(0), free.CR, expr)
-		assert.Equal(t, original.Len, free.Len, expr)
-	}
+// OpenRouter 转 Claude：输入里含缓存读取，先扣掉再按比例算；续期同样只免缓存读取那部分。
+func TestCacheKeepaliveOpenRouterClaudeUsage(t *testing.T) {
+	usage := &dto.Usage{UsageSemantic: "anthropic", PromptTokens: 26004, CompletionTokens: 1, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 26000}}
+	info := keepaliveRelayInfo(types.RelayFormatClaude)
+	info.ChannelMeta = &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenRouter}
+	normal := calculateTextQuotaSummary(keepaliveContext(common.TworkUsage{}), info, usage)
+	free := calculateTextQuotaSummary(keepaliveContext(keepalive), info, usage)
+	assert.Equal(t, 4+2600+5, normal.Quota)
+	assert.Equal(t, 4+5, free.Quota)
 }

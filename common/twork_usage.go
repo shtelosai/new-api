@@ -17,12 +17,15 @@ type TworkUsage struct {
 	Turn    string `json:"twork_turn,omitempty"`
 	Session string `json:"twork_session,omitempty"`
 	Aux     string `json:"twork_aux,omitempty"`
+	// TurnHeaderPresent 请求带了 X-Twork-Turn（不论是否合法）：这种请求不按缓存续期免读。
+	TurnHeaderPresent bool `json:"-"`
 }
 
 var tworkUsageHashPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 func ParseTworkUsageHeaders(header http.Header) TworkUsage {
 	var usage TworkUsage
+	usage.TurnHeaderPresent = len(header.Values("X-Twork-Turn")) > 0
 	for name, target := range map[string]*string{"X-Twork-Turn": &usage.Turn, "X-Twork-Session": &usage.Session} {
 		values := header.Values(name)
 		if len(values) == 1 && tworkUsageHashPattern.MatchString(values[0]) {
@@ -67,5 +70,5 @@ func (usage TworkUsage) AddToOther(other map[string]interface{}) map[string]inte
 // CacheReadFree 缓存续期请求不收「缓存读取」那部分费用（2026-11-24 负责人定：只免缓存读取，未缓存输入、缓存写入与输出照常扣）。
 // 必须同时带合法的会话号；回合请求（带 X-Twork-Turn）不会被解析成辅助请求，冒充者也只能白读自己已付过写入的缓存。
 func (usage TworkUsage) CacheReadFree() bool {
-	return usage.Aux == TworkAuxCacheKeepalive && usage.Session != ""
+	return usage.Aux == TworkAuxCacheKeepalive && usage.Session != "" && !usage.TurnHeaderPresent
 }

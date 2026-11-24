@@ -388,14 +388,13 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			tieredUsedVars = billingexpr.UsedVars(snap.ExprString)
 		}
 		tieredTokens = BuildTieredTokenParams(billingUsage, summary.IsClaudeUsageSemantic, tieredUsedVars)
-		if summary.CacheReadFree {
-			tieredTokens = cacheReadFreeTieredTokens(billingUsage, summary.IsClaudeUsageSemantic, tieredUsedVars, tieredTokens)
-		}
 		tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, tieredTokens)
 		if tieredOk {
 			tieredBillingApplied = true
 			tieredResult = tieredRes
 			summary.Quota = composeTieredTextQuota(relayInfo, summary, tieredQuota, tieredRes)
+			// 分档表达式计费不做续期免读：表达式可能按缓存读取选档，各用量口径也不一，照常扣更稳（生产 Claude 都走比例计费）。
+			summary.CacheReadFree = false
 		}
 	}
 
