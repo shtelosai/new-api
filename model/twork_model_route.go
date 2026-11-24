@@ -23,10 +23,16 @@ func (p TworkRoutePolicy) BlocksModelChannel(channel *Channel, modelName string)
 	if p.OMPVersion != "" {
 		return false
 	}
+	// 4.0 的别名同样按公开模型 ID 判断，不豁免 Auto 或摘要。
+	return p.ExcludeAnthropic && (channel.Type == constant.ChannelTypeAnthropic) != IsTworkClaudeModelName(modelName)
+}
+
+// IsTworkClaudeModelName 按公开模型 ID（最后一个「/」之后）判断是不是 Claude 模型，如 anthropic/claude-3.7-sonnet。
+// 路由与缓存续期计费共用，两边口径一致。
+func IsTworkClaudeModelName(modelName string) bool {
 	name := strings.ToLower(strings.TrimSpace(modelName))
 	name = name[strings.LastIndex(name, "/")+1:]
-	// 4.0 的别名同样按公开模型 ID 判断，不豁免 Auto 或摘要。
-	return p.ExcludeAnthropic && (channel.Type == constant.ChannelTypeAnthropic) != strings.HasPrefix(name, "claude-")
+	return strings.HasPrefix(name, "claude-")
 }
 
 func (p TworkRoutePolicy) Allows(channel *Channel, modelName string) bool {

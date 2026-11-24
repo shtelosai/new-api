@@ -113,3 +113,13 @@ func TestCacheKeepaliveDoesNotApplyToNonClaudeModels(t *testing.T) {
 	assert.False(t, free.CacheReadFree)
 	assert.Equal(t, 4+2600+5, free.Quota)
 }
+
+// 带命名空间的 Claude 模型名（与路由口径一致）也算续期。
+func TestCacheKeepaliveRecognisesNamespacedClaudeModel(t *testing.T) {
+	usage := &dto.Usage{PromptTokens: 4, CompletionTokens: 1, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 26000}}
+	info := keepaliveRelayInfo(types.RelayFormatClaude)
+	info.OriginModelName = "anthropic/claude-3.7-sonnet"
+	free := calculateTextQuotaSummary(keepaliveContext(keepalive), info, usage)
+	assert.True(t, free.CacheReadFree)
+	assert.Equal(t, 4+5, free.Quota)
+}
