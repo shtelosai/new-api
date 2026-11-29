@@ -82,6 +82,11 @@ func Distribute() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, http.StatusBadRequest, "模型级选路声明无效，不能指定固定渠道")
 			return
 		}
+		if !ok && !explicitRoute && routeErr == nil && !imageRoute && !employeeRoute && !policy.ModelRoute && policy.OMPVersion == "" {
+			if external, applies := externalTworkOMPRoute(c, modelRequest.Model); applies {
+				policy = external
+			}
+		}
 		if policy.ExcludeAnthropic || policy.OMPVersion != "" {
 			common.SetContextKey(c, constant.ContextKeyTworkRoutePolicy, policy)
 		}

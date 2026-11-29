@@ -7,8 +7,12 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/gin-gonic/gin"
 )
 
 var tworkVersionPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$`)
@@ -160,4 +164,43 @@ func parseTworkOMPRoute(request *http.Request, formal bool) (model.TworkRoutePol
 		return empty, invalid
 	}
 	return model.TworkRoutePolicy{OMPVersion: request.Header.Get("X-Twork-Omp-Version"), ModelRoute: !pinned, WireAPI: wire}, nil
+}
+
+// externalTworkOMPWires 是外部工具直接调用时请求路径对应的 OMP 协议。
+var externalTworkOMPWires = map[string]string{
+	"/v1/messages":         "anthropic-messages",
+	"/v1/chat/completions": "chat-completions",
+	"/v1/responses":        "responses",
+}
+
+// externalTworkOMPRoute 让外部工具（Claude Code、OpenAI SDK 等）拿用户令牌直接调用时也能用到只挂在 OMP 渠道上的模型。
+// 只在请求完全没带 X-Twork-* 头、而且旧版选路找不到渠道时生效：按请求路径对应的协议走与桌面端相同的 OMP 模型级选路，
+// 授权（token_model_channels）、渠道与计费都和桌面端一致；旧版能选到渠道的请求一律不变。
+// 不带思考档位头，客户端自己的思考参数原样保留。
+func externalTworkOMPRoute(c *gin.Context, modelName string) (model.TworkRoutePolicy, bool) {
+	request := c.Request
+	wire := externalTworkOMPWires[request.URL.Path]
+	tokenID := c.GetInt(string(constant.ContextKeyTokenId))
+	group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+	if wire == "" || modelName == "" || tokenID <= 0 || group == "" || group == "auto" {
+		return model.TworkRoutePolicy{}, false
+	}
+	for name := range request.Header {
+		if strings.HasPrefix(strings.ToLower(name), "x-twork-") {
+			return model.TworkRoutePolicy{}, false
+		}
+	}
+	if legacy, err := model.GetRandomSatisfiedChannelExcluding(group, modelName, 0, request.URL.Path, tokenID, nil, model.TworkRoutePolicy{}); err != nil || legacy != nil {
+		return model.TworkRoutePolicy{}, false
+	}
+	// 会话亲和还指着某个旧渠道时交给旧版流程处理（它可能按通配模型名命中），不改道。
+	if _, found := service.GetPreferredChannelByAffinity(c, modelName, group); found {
+		return model.TworkRoutePolicy{}, false
+	}
+	policy := model.TworkRoutePolicy{OMPVersion: dto.TworkOMPSnapshotVersion(), ModelRoute: true, WireAPI: wire}
+	channel, err := model.GetTworkRoutedChannel(request.Context(), group, modelName, tokenID, request.URL.Path, policy, nil, 0)
+	if err != nil || channel == nil {
+		return model.TworkRoutePolicy{}, false
+	}
+	return policy, true
 }

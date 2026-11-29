@@ -24,7 +24,7 @@ func IsTworkOMPCompatibilityVersion(version string) bool {
 }
 
 // 复用现有参数解释器的数据结构；版本和数据源完全独立，不回退到 Pi 快照。
-var tworkOMPModels = func() map[string]tworkPiCompatibilityProfile {
+var tworkOMPSnapshotVersion, tworkOMPModels = func() (string, map[string]tworkPiCompatibilityProfile) {
 	var catalog struct {
 		Version  string                                 `json:"omp_version"`
 		Profiles map[string]tworkPiCompatibilityProfile `json:"profiles"`
@@ -32,8 +32,13 @@ var tworkOMPModels = func() map[string]tworkPiCompatibilityProfile {
 	if err := common.Unmarshal(tworkOMPModelsJSON, &catalog); err != nil {
 		panic(err)
 	}
-	return catalog.Profiles
+	return catalog.Version, catalog.Profiles
 }()
+
+// TworkOMPSnapshotVersion 是网关内置 OMP 快照的版本；外部请求没有客户端声明的版本时用它记录来源。
+func TworkOMPSnapshotVersion() string {
+	return tworkOMPSnapshotVersion
+}
 
 func SupportsTworkOMPCompatibility(profile, wire string) bool {
 	return slices.Contains(tworkOMPModels[profile].Wires, wire)

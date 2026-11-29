@@ -66,11 +66,12 @@ func TestTworkResponsesRejectsOpaqueChannelHistory(t *testing.T) {
 		`{"previous_response_id":"resp_old","input":"hi"}`,
 		`{"input":[{"type":"item_reference","id":"msg_old"}]}`,
 		`{"input":[{"type":"compaction","encrypted_content":"old-channel"}]}`,
+		`{"conversation":"conv_old","input":"hi"}`,
 	} {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(input))
 		_, err := BuildTworkModelRequest(c, &RelayInfo{ChannelMeta: &ChannelMeta{ChannelSetting: dto.ChannelSettings{TworkWireAPI: "responses"}}})
-		require.Error(t, err)
+		require.ErrorIs(t, err, ErrTworkStatefulHistory, input)
 	}
 }
 
@@ -245,4 +246,28 @@ func TestTworkResponsesCompatibilityVersionRebuildsOriginalEffortOnRetry(t *test
 			}
 		})
 	}
+}
+
+// 外部客户端常不带 stream_options：流式 Chat 要求上游报用量，否则只能估算计费。
+func TestTworkChatStreamShouldRequestUsageWhenClientOmitsStreamOptions(t *testing.T) {
+	previous := constant.ForceStreamOption
+	constant.ForceStreamOption = true
+	t.Cleanup(func() { constant.ForceStreamOption = previous })
+	info := &RelayInfo{ChannelMeta: &ChannelMeta{UpstreamModelName: "glm-5.3", SupportStreamOptions: true}}
+
+	body := map[string]any{"stream": true}
+	adaptTworkChatRequest(body, info, "")
+	assert.Equal(t, map[string]any{"include_usage": true}, body["stream_options"])
+
+	body = map[string]any{"stream": true, "stream_options": map[string]any{"include_usage": false}}
+	adaptTworkChatRequest(body, info, "")
+	assert.Equal(t, true, body["stream_options"].(map[string]any)["include_usage"])
+
+	body = map[string]any{"stream": false}
+	adaptTworkChatRequest(body, info, "")
+	assert.NotContains(t, body, "stream_options")
+
+	body = map[string]any{"stream": true}
+	adaptTworkChatRequest(body, &RelayInfo{ChannelMeta: &ChannelMeta{UpstreamModelName: "glm-5.3"}}, "")
+	assert.NotContains(t, body, "stream_options")
 }

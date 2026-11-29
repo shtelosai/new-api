@@ -10,6 +10,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// ErrTworkStatefulHistory 表示请求依赖渠道专属的服务端状态（previous_response_id、conversation、历史引用、加密压缩）。
+// 模型级选路每次可能换渠道，只接受完整公开历史；这是客户端请求的问题，按 400 返回，不重试。
+var ErrTworkStatefulHistory = errors.New("模型级请求必须携带完整公开历史，不能使用渠道专属恢复 ID、会话、历史引用或加密压缩")
+
 func IsTworkModelRoute(c *gin.Context) bool {
 	return common.GetContextKeyString(c, constant.ContextKeyTworkRouteModel) != ""
 }
@@ -41,7 +45,10 @@ func BuildTworkModelRequest(c *gin.Context, info *RelayInfo) ([]byte, error) {
 		adaptTworkChatRequest(body, info, version)
 	} else {
 		if id, _ := body["previous_response_id"].(string); id != "" {
-			return nil, errors.New("模型级请求必须携带完整公开历史，不能使用渠道专属恢复 ID")
+			return nil, ErrTworkStatefulHistory
+		}
+		if conversation, present := body["conversation"]; present && conversation != nil {
+			return nil, ErrTworkStatefulHistory
 		}
 		// 原生加密思考和响应 ID 只属于原渠道；公开消息及工具调用配对仍保留。
 		if input, ok := body["input"].([]any); ok {
@@ -49,7 +56,7 @@ func BuildTworkModelRequest(c *gin.Context, info *RelayInfo) ([]byte, error) {
 			for _, value := range input {
 				if item, ok := value.(map[string]any); ok {
 					if item["type"] == "item_reference" || item["type"] == "compaction" {
-						return nil, errors.New("模型级请求必须携带完整公开历史，不能使用渠道专属历史引用或加密压缩")
+						return nil, ErrTworkStatefulHistory
 					}
 					if item["type"] == "reasoning" {
 						// Pi 1.0 / 1.1 保留可移植的明文摘要；渠道签名、密文及恢复状态仍不回放。
@@ -125,6 +132,14 @@ func adaptTworkChatRequest(body map[string]any, info *RelayInfo, version string)
 	}
 	if compat.SupportsUsageInStreaming == false {
 		delete(body, "stream_options")
+	} else if stream, _ := body["stream"].(bool); stream && constant.ForceStreamOption && info.SupportStreamOptions {
+		// 与旧版路径一致：外部客户端常不带 stream_options，不要求上游报用量就只能估算计费。
+		options, _ := body["stream_options"].(map[string]any)
+		if options == nil {
+			options = map[string]any{}
+		}
+		options["include_usage"] = true
+		body["stream_options"] = options
 	}
 	if compat.MaxTokensField == "max_tokens" {
 		if value, ok := body["max_completion_tokens"]; ok {
