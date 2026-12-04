@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	appconstant "github.com/QuantumNous/new-api/constant"
@@ -144,6 +145,16 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 	}
 
 	var httpResp *http.Response
+	attemptStart := time.Now()
+	// 重试复用同一个 info：清掉上一次尝试留下的流状态，事件数只算本次新增的。
+	info.StreamStatus, info.ResponsesLastProgressAt = nil, time.Time{}
+	eventsBefore := info.ReceivedResponseCount
+	usageRecorded := false
+	defer func() {
+		if newAPIError != nil && !usageRecorded {
+			logUnrecordedResponsesFailure(c, info, attemptStart, httpResp != nil, info.ReceivedResponseCount-eventsBefore)
+		}
+	}()
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {
 		return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
@@ -173,6 +184,7 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 			if partial, ok := usage.(*dto.Usage); ok && partial != nil && partial.TotalTokens > 0 {
 				info.LastError = newAPIError
 				service.PostTextConsumeQuota(c, info, partial, []string{"Responses 流中断，按已输出用量结算"})
+				usageRecorded = true
 			}
 		}
 		// reset status code 重置状态码

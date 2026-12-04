@@ -185,6 +185,9 @@ type RelayInfo struct {
 
 	StreamStatus *StreamStatus
 
+	// 本次尝试最后一次收到有进展的 Responses 流事件的时间，供失败诊断日志计算静默时长。
+	ResponsesLastProgressAt time.Time
+
 	ThinkingContentInfo
 	TokenCountMeta
 	*ClaudeConvertInfo

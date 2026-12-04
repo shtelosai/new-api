@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
@@ -112,6 +113,12 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				sr.Error(err)
 			}
 			return
+		}
+		switch streamResponse.Type {
+		case "keepalive", "response.in_progress", "response.queued":
+			// 只说明连接还在，不算回复有进展。
+		default:
+			info.ResponsesLastProgressAt = time.Now()
 		}
 		if streamResponse.Response != nil && streamResponse.Response.Usage != nil && streamResponse.Response.Usage.InputTokensDetails != nil {
 			details := streamResponse.Response.Usage.InputTokensDetails.Clone()
