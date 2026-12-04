@@ -6,6 +6,13 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// registerImageJobAdminRoutes 是超时任务的人工核查与退款入口，仅超级管理员。
+func registerImageJobAdminRoutes(api *gin.RouterGroup) {
+	r := api.Group("/image-job", middleware.RootAuth())
+	r.GET("/stuck", controller.ListStuckImageJobs)
+	r.POST("/:id/refund", controller.RefundStuckImageJob)
+}
+
 func SetImageJobRouter(engine *gin.Engine) {
 	r := engine.Group("/v1/image-tasks", middleware.RouteTag("image_tasks"), middleware.ImageJobAuth(), middleware.CaptureTworkUsage)
 	r.GET("/capabilities", controller.ImageJobCapabilities)

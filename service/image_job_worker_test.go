@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -211,6 +212,85 @@ func TestImageJobPollsUnknownTasksLessOftenThanRunningTasks(t *testing.T) {
 			assert.Equal(t, tc.status, current.Status)
 			assert.GreaterOrEqual(t, current.NextPollAt, before+tc.minDelay)
 			assert.LessOrEqual(t, current.NextPollAt, after+tc.maxDelay)
+		})
+	}
+}
+
+func TestImageJobAutoRefundsOnlyOldUnknownTasksTheAdapterConfirms(t *testing.T) {
+	picture := imageJobPNG(t, 1024, 1024)
+	unknown := map[string]any{"status": "unknown"}
+	for _, tc := range []struct {
+		name          string
+		age           time.Duration
+		jobStatus     string
+		providerID    string
+		httpStatus    int
+		reply         map[string]any
+		switchOff     bool
+		finalStatus   string
+		finalErrCode  string
+		finalReserved int
+		finalCharged  int
+		posts         int32
+	}{
+		{name: "满三天仍未知", age: 73 * time.Hour, jobStatus: "unknown", httpStatus: 200, reply: unknown, finalStatus: "failed", finalErrCode: "image_unknown_expired"},
+		{name: "满三天查无此任务不再重新提交", age: 73 * time.Hour, jobStatus: "unknown", httpStatus: 404, reply: map[string]any{"error": map[string]any{"code": "image_task_not_found"}}, finalStatus: "failed", finalErrCode: "image_unknown_expired"},
+		{name: "未满三天", age: 71 * time.Hour, jobStatus: "unknown", httpStatus: 200, reply: unknown, finalStatus: "unknown", finalReserved: 150000},
+		{name: "适配服务不可用", age: 73 * time.Hour, jobStatus: "unknown", httpStatus: 503, reply: map[string]any{"error": map[string]any{"code": "image_task_store_unavailable"}}, finalStatus: "unknown", finalReserved: 150000},
+		{name: "路由配错的 404", age: 73 * time.Hour, jobStatus: "unknown", providerID: "up", httpStatus: 404, reply: map[string]any{"error": map[string]any{"code": "not_found"}}, finalStatus: "unknown", finalReserved: 150000},
+		{name: "网关还没记为未知", age: 73 * time.Hour, jobStatus: "running", providerID: "up", httpStatus: 200, reply: unknown, finalStatus: "unknown", finalReserved: 150000},
+		{name: "自动退款关闭", age: 73 * time.Hour, jobStatus: "unknown", httpStatus: 200, reply: unknown, switchOff: true, finalStatus: "unknown", finalReserved: 150000},
+		{name: "迟到的成功照常交付扣费", age: 73 * time.Hour, jobStatus: "unknown", providerID: "up", httpStatus: 200, reply: map[string]any{"status": "succeeded", "provider_task_id": "up", "image_count": 1}, finalStatus: "succeeded", finalCharged: 150000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			var jobID string
+			s, token, server := imageJobServiceFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/result") {
+					_, _ = w.Write(picture)
+					return
+				}
+				if r.Method == http.MethodPost {
+					posts.Add(1)
+				}
+				body := map[string]any{"id": jobID}
+				for key, value := range tc.reply {
+					body[key] = value
+				}
+				imageJobJSON(w, tc.httpStatus, body)
+			})
+			if tc.switchOff {
+				t.Setenv("TWORK_IMAGE_TASKS_AUTO_REFUND_ENABLED", "false")
+			}
+			jobID = createImageJobs(t, s, token.Id, "old", 1)[0]
+			require.NoError(t, model.DB.Model(&model.ImageJob{}).Where("id = ?", jobID).Updates(map[string]any{
+				"status": tc.jobStatus, "provider_task_id": tc.providerID, "channel_id": 3, "adapter_base_url": server.URL + "/kie", "image_provider": "kie", "model_family": "flare", "attempted_channels": "[3]", "created_at": time.Now().Add(-tc.age).Unix(),
+			}).Error)
+
+			// 推进两步：第二步验证已退款的任务不会再退一次。
+			for range 2 {
+				err := s.RunOnce(context.Background())
+				if tc.httpStatus == 200 {
+					require.NoError(t, err)
+				}
+				require.NoError(t, model.DB.Model(&model.ImageJob{}).Where("id = ?", jobID).Update("next_poll_at", 0).Error)
+				if tc.jobStatus == "running" {
+					break
+				}
+			}
+
+			current, err := model.GetImageJob(context.Background(), token.Id, jobID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.finalStatus, current.Status)
+			assert.Equal(t, tc.finalErrCode, current.ErrorCode)
+			assert.Equal(t, tc.finalReserved, current.ReservedQuota)
+			assert.Equal(t, tc.finalCharged, current.ChargedQuota)
+			assert.Equal(t, tc.posts, posts.Load())
+			require.NoError(t, model.DB.First(token, token.Id).Error)
+			assert.Equal(t, 1000000-tc.finalReserved-tc.finalCharged, token.RemainQuota)
+			var user model.User
+			require.NoError(t, model.DB.First(&user, token.UserId).Error)
+			assert.Equal(t, 5000000-tc.finalReserved-tc.finalCharged, user.Quota)
 		})
 	}
 }

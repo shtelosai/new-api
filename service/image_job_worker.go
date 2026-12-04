@@ -31,8 +31,10 @@ const (
 	// 单步可能因适配服务卡住占用近三分钟，几个 worker 并发领取（租约防重）让其他任务照常推进。
 	// 每步可能持有数十 MB 的请求与结果，网关和适配服务内存都随并发增长，数量不宜再大。
 	imageJobWorkers = 4
-	// 失败或结果未知的任务隔这么多个轮询周期再追问：适配服务每次查询都读整行（含参考图）。
+	// 失败或结果未知的任务隔这么多个轮询周期再追问，故障时不让积压任务反复压向适配服务。
 	imageJobSlowPollRounds = 10
+	// 创建满三天仍结果未知就自动退款；满 24 小时起进入人工核查，中间留两天查上游账单。
+	imageJobAutoRefundAfterSeconds = 3 * model.ImageJobReviewAfterSeconds
 )
 
 // Run 持续推进任务直到 ctx 结束。维护动作单独成环，不受任务步骤卡住或报错影响。
@@ -188,6 +190,14 @@ func (s *ImageJobService) advance(ctx context.Context, job *model.ImageJob) erro
 	if err != nil {
 		return err
 	}
+	// 只在适配服务当场确认拿不出图时退款；连不上时不会走到这里，图可能已经生成好只是看不到。
+	if job.Status == "unknown" && time.Now().Unix()-job.CreatedAt >= imageJobAutoRefundAfterSeconds && imageJobAdapterHasNoResult(status, response, job.ID) && common.GetEnvOrDefaultBool("TWORK_IMAGE_TASKS_AUTO_REFUND_ENABLED", true) {
+		settled, err := model.RefundImageJob(ctx, job.ID, model.ImageJobErrorUnknownExpired, job.LeaseOwner)
+		if err == nil && settled != nil {
+			common.SysLog(fmt.Sprintf("异步图片任务超时仍结果未知，已自动退款: job=%s user=%d quota=%d", settled.ID, settled.UserID, settled.ReservedQuota))
+		}
+		return err
+	}
 	if status == 404 && (job.Status == "submitting" || job.Status == "unknown") && job.ProviderTaskID == "" {
 		// adapter 对 route+job_id 持久幂等；网络中断只重放同一接收标识，禁止新 ID/换渠道。
 		authorized, err := model.ImageJobChannels(ctx, job.TokenID, request)
@@ -209,6 +219,24 @@ func (s *ImageJobService) advance(ctx context.Context, job *model.ImageJob) erro
 		return errors.New("图片任务响应身份不一致")
 	}
 	return s.applyStatus(ctx, job, request, channel, result)
+}
+
+// imageJobAdapterHasNoResult 只认适配服务对这个任务的明确回应：仍是 unknown，或查无此任务。
+// 路由配错等其他 404 不算。
+func imageJobAdapterHasNoResult(status int, body []byte, id string) bool {
+	switch status {
+	case 200:
+		var result imageAdapterStatus
+		return common.Unmarshal(body, &result) == nil && result.ID == id && result.Status == "unknown"
+	case 404:
+		var problem struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		return common.Unmarshal(body, &problem) == nil && problem.Error.Code == "image_task_not_found"
+	}
+	return false
 }
 
 func (s *ImageJobService) submit(ctx context.Context, job *model.ImageJob, r model.ImageJobRequest, ch *model.Channel) error {

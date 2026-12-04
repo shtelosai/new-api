@@ -611,4 +611,6 @@ func TestImageJobAccountingMySQLTransactions(t *testing.T) {
 	t.Run("external_quota_sync_order", TestImageJobAccountingPreparePrecedesExternalQuotaSynchronization)
 	t.Run("claim_never_stale", TestImageJobClaimNeverReturnsAStaleCandidate)
 	t.Run("concurrent_settlement", TestImageJobConcurrentSettlementKeepsBalancesExact)
+	t.Run("manual_refund_boundary", TestImageJobManualRefundOnlyTakesUnfinishedTasksOlderThanADay)
+	t.Run("concurrent_refunds", TestImageJobConcurrentRefundsSettleEachTaskOnce)
 }

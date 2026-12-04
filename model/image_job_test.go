@@ -278,6 +278,114 @@ func TestImageJobConcurrentSettlementKeepsBalancesExact(t *testing.T) {
 	assert.Equal(t, int64(6), logs)
 }
 
+func TestImageJobManualRefundOnlyTakesUnfinishedTasksOlderThanADay(t *testing.T) {
+	a, _ := imageJobFixture(t)
+	ctx := context.Background()
+	now := time.Now().Unix()
+	create := func(requestID string, age int64) *ImageJob {
+		job, _, err := CreateImageJob(ctx, a.Id, ImageJobRequest{ClientRequestID: requestID, ClientSessionID: "s", Prompt: "保密的提示词"})
+		require.NoError(t, err)
+		require.NoError(t, DB.Model(&ImageJob{}).Where("id = ?", job.ID).Updates(map[string]any{"status": "unknown", "created_at": now - age}).Error)
+		return job
+	}
+	stuck := create("stuck", ImageJobReviewAfterSeconds+60)
+	fresh := create("fresh", ImageJobReviewAfterSeconds-60)
+	finished := create("finished", ImageJobReviewAfterSeconds+120)
+	require.NoError(t, SettleImageJob(ctx, finished.ID, false, "provider_rejected"))
+
+	items, total, reserved, err := ListStuckImageJobs(ctx, now, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, stuck.ID, items[0].ID)
+	assert.Equal(t, int64(1), total)
+	assert.Equal(t, int64(150000), reserved)
+	encoded, err := common.Marshal(items)
+	require.NoError(t, err)
+	assert.NotContains(t, string(encoded), "保密的提示词")
+
+	_, err = RefundStuckImageJob(ctx, "ij_missing", now)
+	assert.ErrorIs(t, err, ErrImageJobNotFound)
+	_, err = RefundStuckImageJob(ctx, fresh.ID, now)
+	assert.ErrorIs(t, err, ErrImageJobTooRecent)
+	_, err = RefundStuckImageJob(ctx, finished.ID, now)
+	assert.ErrorIs(t, err, ErrImageJobSettled)
+	refunded, err := RefundStuckImageJob(ctx, stuck.ID, now)
+	require.NoError(t, err)
+	assert.Equal(t, 150000, refunded.ReservedQuota)
+	_, err = RefundStuckImageJob(ctx, stuck.ID, now)
+	assert.ErrorIs(t, err, ErrImageJobSettled)
+
+	current, err := GetImageJob(ctx, a.Id, stuck.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "failed", current.Status)
+	assert.Equal(t, ImageJobErrorManualRefund, current.ErrorCode)
+	require.NoError(t, DB.First(a, a.Id).Error)
+	assert.Equal(t, 1000000-150000, a.RemainQuota, "只剩未满一天任务的预扣")
+}
+
+// 人工退款、重复点击与 worker 结算抢同一批任务：每个任务只结算一次。
+func TestImageJobConcurrentRefundsSettleEachTaskOnce(t *testing.T) {
+	a, _ := imageJobFixture(t)
+	ctx := context.Background()
+	now := time.Now().Unix()
+	var ids []string
+	for i := range 6 {
+		job, _, err := CreateImageJob(ctx, a.Id, ImageJobRequest{ClientRequestID: fmt.Sprintf("race-%d", i), ClientSessionID: "s", Prompt: "杯子"})
+		require.NoError(t, err)
+		require.NoError(t, DB.Model(&ImageJob{}).Where("id = ?", job.ID).Updates(map[string]any{"status": "settling", "channel_id": 9126, "result_hash": "digest", "actual_size": "1024x1024", "output_format": "png", "bytes": 123, "created_at": now - ImageJobReviewAfterSeconds - 60}).Error)
+		ids = append(ids, job.ID)
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	refunds := map[string]int{}
+	var unexpected []error
+	record := func(err error) {
+		if err == nil || errors.Is(err, ErrImageJobSettled) {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		unexpected = append(unexpected, err)
+	}
+	for _, id := range ids {
+		for range 3 {
+			wg.Go(func() {
+				job, err := RefundStuckImageJob(ctx, id, now)
+				record(err)
+				if job != nil {
+					mu.Lock()
+					refunds[id]++
+					mu.Unlock()
+				}
+			})
+		}
+		wg.Go(func() { record(SettleImageJob(ctx, id, true, "")) })
+	}
+	wg.Wait()
+	require.Empty(t, unexpected)
+
+	charged := 0
+	for _, id := range ids {
+		job, err := GetImageJob(ctx, a.Id, id)
+		require.NoError(t, err)
+		assert.Zero(t, job.ReservedQuota)
+		if job.Status == "succeeded" {
+			assert.Zero(t, refunds[id])
+			charged += job.ChargedQuota
+		} else {
+			assert.Equal(t, 1, refunds[id])
+			assert.Zero(t, job.ChargedQuota)
+		}
+	}
+	require.NoError(t, DB.First(a, a.Id).Error)
+	assert.Equal(t, 1000000-charged, a.RemainQuota)
+	assert.Equal(t, charged, a.UsedQuota)
+	var user User
+	require.NoError(t, DB.First(&user, a.UserId).Error)
+	assert.Equal(t, 3000000-charged, user.Quota)
+	assert.Equal(t, charged, user.UsedQuota)
+}
+
 func TestImageJobRuntimeNeverEntersLegacySelection(t *testing.T) {
 	a, _ := imageJobFixture(t)
 	channels, err := ImageJobChannels(context.Background(), a.Id, ImageJobRequest{Resolution: "1k", Size: "1:1", Background: "opaque"})

@@ -333,7 +333,7 @@ func TestImageJobSettlingWaitsForDurableResultAndExpirationNeverRegenerates(t *t
 	assert.False(t, replay.View().CanDownload)
 }
 
-func TestImageJobUnknownExpirationNeverReleasesReservation(t *testing.T) {
+func TestImageJobFreshUnknownWithExpiredResultKeepsReservation(t *testing.T) {
 	var posts atomic.Int32
 	var jobID string
 	s, token, _ := imageJobServiceFixture(t, func(w http.ResponseWriter, r *http.Request) {

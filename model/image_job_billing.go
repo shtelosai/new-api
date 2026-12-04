@@ -25,11 +25,22 @@ type ImageJobLogReceipt struct {
 }
 
 func SettleImageJob(ctx context.Context, id string, success bool, errorCode string, leaseOwner ...string) error {
+	_, err := settleImageJob(ctx, id, success, errorCode, leaseOwner...)
+	return err
+}
+
+// RefundImageJob 把未结束的任务按失败结算并退回预扣；返回结算前的任务，任务早已结束时返回 nil。
+func RefundImageJob(ctx context.Context, id, errorCode string, leaseOwner ...string) (*ImageJob, error) {
+	return settleImageJob(ctx, id, false, errorCode, leaseOwner...)
+}
+
+func settleImageJob(ctx context.Context, id string, success bool, errorCode string, leaseOwner ...string) (*ImageJob, error) {
 	var identity ImageJob
 	if err := DB.WithContext(ctx).Select("token_id").Where("id = ?", id).First(&identity).Error; err != nil {
-		return err
+		return nil, err
 	}
-	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	var settled *ImageJob
+	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var token Token
 		if err := lockForUpdate(tx.Unscoped()).First(&token, identity.TokenID).Error; err != nil {
 			return err
@@ -87,8 +98,14 @@ func SettleImageJob(ctx context.Context, id string, success bool, errorCode stri
 				return err
 			}
 		}
+		before := job
+		settled = &before
 		return tx.Model(&ImageJob{}).Where("id = ?", job.ID).Updates(fields).Error
 	})
+	if err != nil {
+		return nil, err
+	}
+	return settled, nil
 }
 
 func ProjectImageJobLogs(ctx context.Context) error {

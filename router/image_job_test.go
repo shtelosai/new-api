@@ -3,15 +3,19 @@ package router
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/gin-contrib/sessions"
+	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -343,4 +347,77 @@ func TestCanvasImageRouteRequiresModelAndReportsOwnPrice(t *testing.T) {
 	require.Equal(t, 200, w.Code)
 	assert.Contains(t, w.Body.String(), "GPT Image 2.6 Flare")
 	assert.NotContains(t, w.Body.String(), "supergpt")
+}
+
+func TestImageJobStuckReviewAndRefundRequireRoot(t *testing.T) {
+	_, token, _ := imageJobHTTPFixture(t, false)
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", token.Id).Update("remain_quota", 300000).Error)
+	ctx := context.Background()
+	create := func(requestID string, age int64) string {
+		job, _, err := model.CreateImageJob(ctx, token.Id, model.ImageJobRequest{ClientRequestID: requestID, ClientSessionID: "s", Prompt: "杯子"})
+		require.NoError(t, err)
+		require.NoError(t, model.DB.Model(&model.ImageJob{}).Where("id = ?", job.ID).Updates(map[string]any{"status": "unknown", "created_at": time.Now().Unix() - age}).Error)
+		return job.ID
+	}
+	stuck := create("stuck", model.ImageJobReviewAfterSeconds+60)
+	fresh := create("fresh", 60)
+	for id, role := range map[int]int{100: common.RoleRootUser, 101: common.RoleAdminUser} {
+		user := model.User{Id: id, Username: fmt.Sprintf("operator-%d", id), AffCode: fmt.Sprintf("op%d", id), Role: role, Status: common.UserStatusEnabled, Group: "default"}
+		user.SetAccessToken(fmt.Sprintf("operator-access-%d", id))
+		require.NoError(t, model.DB.Create(&user).Error)
+	}
+	engine := gin.New()
+	engine.Use(sessions.Sessions("session", cookie.NewStore([]byte("image-job-test"))))
+	registerImageJobAdminRoutes(engine.Group("/api"))
+	call := func(operator int, method, path string, body any) string {
+		encoded, err := common.Marshal(body)
+		require.NoError(t, err)
+		r := httptest.NewRequest(method, path, bytes.NewReader(encoded))
+		r.Header.Set("Authorization", fmt.Sprintf("operator-access-%d", operator))
+		r.Header.Set("New-Api-User", strconv.Itoa(operator))
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, r)
+		return w.Body.String()
+	}
+	refund := func(operator int, id, reason string) string {
+		return call(operator, http.MethodPost, "/api/image-job/"+id+"/refund", map[string]any{"reason": reason})
+	}
+
+	assert.Contains(t, call(101, http.MethodGet, "/api/image-job/stuck", nil), `"success":false`)
+	assert.Contains(t, refund(101, stuck, "上游未出图"), `"success":false`)
+	list := call(100, http.MethodGet, "/api/image-job/stuck", nil)
+	assert.Contains(t, list, stuck)
+	assert.NotContains(t, list, fresh)
+	assert.Contains(t, list, `"reserved_quota":150000`)
+	assert.Contains(t, refund(100, stuck, "  "), `"success":false`)
+	assert.Contains(t, refund(100, fresh, "上游未出图"), `"success":false`)
+	assert.Contains(t, refund(100, stuck, "上游未出图"), `"refunded_quota":150000`)
+	assert.Contains(t, refund(100, stuck, "重复点击"), "已经结束")
+
+	require.NoError(t, model.DB.First(token, token.Id).Error)
+	assert.Equal(t, 150000, token.RemainQuota)
+	// 三次被拒绝的退款由鉴权链路异步记兜底审计，等它们落盘再收尾。
+	require.Eventually(t, func() bool {
+		var count int64
+		model.LOG_DB.Model(&model.Log{}).Where("type = ?", model.LogTypeManage).Count(&count)
+		return count == 4
+	}, 5*time.Second, 10*time.Millisecond)
+	var logs []model.Log
+	require.NoError(t, model.LOG_DB.Where("type = ? AND other LIKE ?", model.LogTypeManage, "%image_job.refund%").Find(&logs).Error)
+	require.Len(t, logs, 1)
+	assert.Equal(t, 100, logs[0].UserId)
+	assert.Contains(t, logs[0].Other, stuck)
+	assert.Contains(t, logs[0].Other, "上游未出图")
+}
+
+func TestImageJobAdminRoutesRegisterWithoutConflict(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	require.NotPanics(t, func() { SetApiRouter(engine) })
+	routes := []string{}
+	for _, route := range engine.Routes() {
+		routes = append(routes, route.Method+" "+route.Path)
+	}
+	assert.Contains(t, routes, "GET /api/image-job/stuck")
+	assert.Contains(t, routes, "POST /api/image-job/:id/refund")
 }
