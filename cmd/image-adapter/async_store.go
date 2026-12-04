@@ -199,9 +199,11 @@ func asyncTaskKey(route, id string) string {
 	sum := sha256.Sum256([]byte(route + "\x00" + id))
 	return fmt.Sprintf("%x", sum)
 }
+
+// get 供查状态和取结果用，不读 payload（参考图单条可达 60MB）。返回值缺 payload，不能传给 save。
 func (m *AsyncManager) get(route, id string) (*asyncTask, error) {
 	var task asyncTask
-	err := m.db.First(&task, "key = ? AND route = ?", asyncTaskKey(route, id), route).Error
+	err := m.db.Omit("payload").First(&task, "key = ? AND route = ?", asyncTaskKey(route, id), route).Error
 	return &task, err
 }
 func (m *AsyncManager) create(route string, request *AsyncRequest) (*asyncTask, *AsyncError) {
@@ -584,6 +586,17 @@ func (m *AsyncManager) cleanup() error {
 		}
 		// 保留哈希和终态墓碑，过期 ID 也绝不生成第二次；敏感输入与临时上游地址清空。
 		if err := m.db.Model(&asyncTask{}).Where("key = ?", task.Key).Updates(map[string]any{"expired": true, "payload": nil, "result_urls": nil}).Error; err != nil {
+			return err
+		}
+	}
+	// 超时的 unknown 不会再被 runOnce 推进，只清提示词与参考图；状态和请求哈希保留，同 ID 重放仍不生成。
+	var unknown []asyncTask
+	if err := m.db.Select("key").Where("status = ? AND deadline_at <= ? AND payload IS NOT NULL", "unknown", time.Now().Unix()).Limit(100).Find(&unknown).Error; err != nil {
+		return err
+	}
+	for _, task := range unknown {
+		// UpdateColumn 保留 updated_at，它记录任务最后一次状态变化。
+		if err := m.db.Model(&asyncTask{}).Where("key = ?", task.Key).UpdateColumn("payload", nil).Error; err != nil {
 			return err
 		}
 	}

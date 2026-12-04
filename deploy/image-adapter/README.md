@@ -38,7 +38,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
 
 安装本目录 systemd unit，`daemon-reload` 后仅启动 `image-adapter.service`；不重启其他服务。只监听 loopback、RFC1918 或 Tailscale CGNAT 地址，不开公网端口。生产示例部署在现有新加坡 sg-ecs 节点，监听 Tailscale `100.88.103.99:8320`；上海节点直连供应商存在异常解析和 TLS 重置，不应固定供应商 IP 或修改宿主机全局 DNS。健康检查 `GET /healthz` 返回 revision、进程启动时间 `started_at`、在途数和计数；启用异步任务时还要求任务库 3 秒内可读，读不到返回 503、`ok=false`、`task_store=unavailable`（监控靠它和 `started_at` 变化发现卡死与反复重启）。更新本服务时 SIGTERM 关闭接入并等待最多 280 秒排空，systemd 停止预算 300 秒。
 
-首次上线新版持久任务可使用 `image-adapter-async.service` 单独监听 `100.88.103.99:8321`；独立 `/etc/twork-image-adapter-async/` 配置与 `/var/lib/twork-image-adapter-async/` 状态目录。旧 8320 同步服务继续运行，新四渠道只指向 8321，无需打断旧生图请求。异步 unknown 任务不按终态保留期清理，须核实受理及费用后再处理。
+首次上线新版持久任务可使用 `image-adapter-async.service` 单独监听 `100.88.103.99:8321`；独立 `/etc/twork-image-adapter-async/` 配置与 `/var/lib/twork-image-adapter-async/` 状态目录。旧 8320 同步服务继续运行，新四渠道只指向 8321，无需打断旧生图请求。异步 unknown 任务行不按终态保留期清理，须核实受理及费用后再处理；超过任务超时后其提示词与参考图会被清掉。
 
 New API 新增类型 1 渠道：Base URL `http://100.88.103.99:8320/apimart`，模型 `gpt-image-2.5-flare`，ratio=1，无参数/请求头覆盖；不要配置 `image_provider`。先限制测试范围并显式指定渠道验收，再开放当前图片用户范围、priority=110，并在现有图片池中加入 ID。新 ID 的池配置需要 Twork 后端重新载入配置；不等同于 New API 发布。
 
@@ -101,7 +101,7 @@ APIMart 新接口直接传比例和原生档位，不使用旧同步接口的像
 - 状态：`queued/submitting/running/downloading/succeeded/failed/unknown`。SQLite 使用 WAL + FULL 同步落盘，结果临时文件 fsync 后原子替换。systemd `StateDirectory` 提供持久目录；单机同一目录只允许一个进程持锁，异步 worker 数1–8，队列容量有界，独立于旧同步 slots。
 - 服务上下文与 HTTP 请求分离，客户端退出不取消任务。进程重启后，有上游 ID 只查询原任务；`submitting` 而没有 ID 的崩溃窗口标为 `unknown`，不自动再提交。恢复 ID 无法确定时需要运营核查。
 - `retryable=true` **仅代表已确定没有创建上游生图任务**：队列满、参考图上传/下载暂不可用、提交前能力不支持、上游明确401/402/403/404/429拒绝且没有任务ID等。400/422参数拒绝不可切备用；5xx/读超时为未知提交。响应出现有效任务ID时，无论HTTP/code是否报错均保存该ID并只查询；无效非空ID也按未知提交处理。`unknown`、已受理失败、下载失败一律不能跨渠道重新生成。状态查询的 `retryable` 仅针对“创建新的生成尝试”，并不禁止继续查询原 ID。
-- 下载失败回到查询同一个上游 ID，可刷新临时结果 URL；永远不重新生成。任务最多跟踪24小时，到期未能确认则保留 `unknown`。任务进入 `succeeded/failed` 即清掉提示词与参考图；结果默认7天后清理；保留 ID、请求哈希和终态墓碑，过期后重发相同 ID 不生成第二次。需要备份状态目录，不能通过删库解决故障。
+- 下载失败回到查询同一个上游 ID，可刷新临时结果 URL；永远不重新生成。任务最多跟踪24小时，到期未能确认则保留 `unknown`。任务进入 `succeeded/failed` 即清掉提示词与参考图；`unknown` 超过任务超时后不再推进，由每小时一次（启动时也跑一次）的清理分批清掉提示词与参考图，每批最多100条，不可恢复，任务行、状态、请求哈希和上游任务号保留，重发相同 ID 仍不生成；结果默认7天后清理；保留 ID、请求哈希和终态墓碑，过期后重发相同 ID 不生成第二次。需要备份状态目录，不能通过删库解决故障。
 - 本服务不扣费，也不决定 Kie/APIMart 顺序；渠道选择、一次性结算及退款由 New API/业务后端负责。网关必须先持久化稳定 `job_id`，创建响应丢失时先查同一 ID，不能把普通 HTTP 5xx 等同于允许重生图。
 - 新异步接口输出最大64 MiB、40,000,000像素（单边8192）；输入单张解码后20 MiB、蒙版4 MiB，全部 Data URL 编码后60 MiB，HTTP请求体64 MiB。以上旧同步接口限额保持原样。
 - 用户图片只接受有界图片 Data URL 或公网 HTTPS，下载验证所有 DNS 结果并固定已验证 IP；先完整解码，再转存到供应商临时文件。不会向用户提供的地址发送上游认证。日志不记录图片、提示词、供应商响应正文或密钥。

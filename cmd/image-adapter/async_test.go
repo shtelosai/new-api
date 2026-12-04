@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"fmt"
 	"image"
 	"image/png"
 	"io"
@@ -236,6 +237,14 @@ func TestAsyncRejectsUnsupportedAndInvalidBeforeSubmission(t *testing.T) {
 	}
 }
 
+// get 不读 payload，断言库内参考图须单独查这一列。
+func storedPayload(t *testing.T, manager *AsyncManager, key string) []byte {
+	t.Helper()
+	var task asyncTask
+	require.NoError(t, manager.db.Select("payload").First(&task, "key = ?", key).Error)
+	return task.Payload
+}
+
 func TestAsyncDownloadRecoveryAndExpiryNeverRegenerates(t *testing.T) {
 	var submits, downloads atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -280,7 +289,7 @@ func TestAsyncDownloadRecoveryAndExpiryNeverRegenerates(t *testing.T) {
 	assert.Equal(t, "1254x1254", task.ActualSize)
 	assert.Equal(t, int32(1), submits.Load())
 	// 结束后立即丢弃提示词与参考图，靠请求哈希保持幂等。
-	assert.Empty(t, task.Payload)
+	assert.Empty(t, storedPayload(t, manager, task.Key))
 	replay, e := manager.create("kie", request)
 	require.Nil(t, e)
 	assert.Equal(t, "succeeded", replay.Status)
@@ -289,7 +298,7 @@ func TestAsyncDownloadRecoveryAndExpiryNeverRegenerates(t *testing.T) {
 	task, err = manager.get("kie", "recover")
 	require.NoError(t, err)
 	assert.True(t, task.Expired)
-	assert.Empty(t, task.Payload)
+	assert.Empty(t, storedPayload(t, manager, task.Key))
 	_, e = manager.create("kie", request)
 	require.Nil(t, e)
 	server := &Server{Routes: routes, Async: manager}
@@ -830,11 +839,84 @@ func TestAsyncUnknownSurvivesRetentionAndRestart(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "unknown", current.Status)
 	assert.False(t, current.Expired)
-	assert.NotEmpty(t, current.Payload)
+	assert.NotEmpty(t, storedPayload(t, resumed, current.Key))
 	replay, e := resumed.create("kie", request)
 	require.Nil(t, e)
 	assert.Equal(t, current.Key, replay.Key)
 	assert.Equal(t, "unknown", replay.Status)
+}
+
+func TestAsyncCleanupDropsOnlyInputsOfTimedOutUnknown(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(500)
+	}))
+	defer upstream.Close()
+	config := AsyncConfig{Enabled: true, DataDir: filepath.Join(t.TempDir(), "tasks"), Workers: 4, MaxPending: 8, TaskTimeoutSeconds: 3600, RetentionHours: 24}
+	routes := map[string]Route{"kie": {AsyncProvider: &Kie{BaseURL: upstream.URL, Client: upstream.Client()}, Token: "key", Models: map[string]bool{"gpt-image-2.5-flare": true}}}
+	manager, err := openAsyncManager(config, routes, &http.Client{}, time.Millisecond)
+	require.NoError(t, err)
+	past := time.Now().Add(-time.Minute).Unix()
+	cases := []struct {
+		id, status, providerID string
+		deadline               int64
+		dropped                bool
+	}{
+		{"timed-out", "unknown", "upstream-task", past, true},
+		{"timed-out-without-id", "unknown", "", past, true},
+		{"still-tracked", "unknown", "upstream-task", time.Now().Add(time.Hour).Unix(), false},
+		// 过了时限但尚未被推进成终态的任务，仍由推进循环决定去向。
+		{"not-yet-advanced", "running", "upstream-task", past, false},
+	}
+	request := func(id string) *AsyncRequest {
+		return &AsyncRequest{JobID: id, Model: "gpt-image-2.5-flare", Prompt: "杯子", Size: "1:1", Resolution: "1k"}
+	}
+	before := map[string]asyncTask{}
+	for _, tc := range cases {
+		task, e := manager.create("kie", request(tc.id))
+		require.Nil(t, e)
+		require.NoError(t, manager.db.Model(task).UpdateColumns(map[string]any{"status": tc.status, "provider_task_id": tc.providerID, "error_code": "image_task_timeout", "deadline_at": tc.deadline, "updated_at": past}).Error)
+		stored, err := manager.get("kie", tc.id)
+		require.NoError(t, err)
+		before[tc.id] = *stored
+	}
+	require.NoError(t, manager.cleanup())
+	for _, tc := range cases {
+		current, err := manager.get("kie", tc.id)
+		require.NoError(t, err)
+		assert.Equal(t, before[tc.id], *current, "%s 除 payload 外不得改动", tc.id)
+		assert.Equal(t, tc.dropped, storedPayload(t, manager, current.Key) == nil, tc.id)
+	}
+
+	require.NoError(t, manager.db.Where("job_id IN ?", []string{"still-tracked", "not-yet-advanced"}).Delete(&asyncTask{}).Error)
+	require.NoError(t, manager.Close())
+	resumed, err := openAsyncManager(config, routes, &http.Client{}, time.Millisecond)
+	require.NoError(t, err)
+	defer resumed.Close()
+	server := &Server{Routes: routes, Async: resumed}
+	for _, id := range []string{"timed-out", "timed-out-without-id"} {
+		replay, e := resumed.create("kie", request(id))
+		require.Nil(t, e)
+		assert.Equal(t, "unknown", replay.Status)
+		changed := request(id)
+		changed.Prompt = "猫"
+		_, e = resumed.create("kie", changed)
+		require.NotNil(t, e)
+		assert.Equal(t, "image_task_conflict", e.Code)
+		for path, code := range map[string]int{"": 200, "/result": 409} {
+			r := httptest.NewRequest("GET", "/kie/v1/image-tasks/"+id+path, nil)
+			r.Header.Set("Authorization", "Bearer key")
+			w := httptest.NewRecorder()
+			server.ServeHTTP(w, r)
+			assert.Equal(t, code, w.Code, w.Body.String())
+		}
+	}
+	require.NoError(t, resumed.runOnce(context.Background()))
+	assert.Zero(t, upstreamCalls.Load())
+	var count int64
+	require.NoError(t, resumed.db.Model(&asyncTask{}).Count(&count).Error)
+	assert.Equal(t, int64(2), count)
 }
 
 // 升级前结束的任务仍带参考图原文；整批读进内存会超过服务上限，清理被杀后永远重来。
@@ -846,6 +928,7 @@ func TestAsyncCleanupDoesNotLoadStoredInputs(t *testing.T) {
 	const size = 4 << 20
 	for _, key := range []string{"a", "b", "c", "d"} {
 		require.NoError(t, manager.db.Create(&asyncTask{Key: key, Status: "succeeded", Payload: make([]byte, size)}).Error)
+		require.NoError(t, manager.db.Create(&asyncTask{Key: "unknown-" + key, Status: "unknown", Payload: make([]byte, size), DeadlineAt: time.Now().Add(-time.Minute).Unix()}).Error)
 	}
 	require.NoError(t, manager.db.Model(&asyncTask{}).Where("1 = 1").UpdateColumn("updated_at", time.Now().Add(-25*time.Hour).Unix()).Error)
 	var before, after runtime.MemStats
@@ -853,9 +936,40 @@ func TestAsyncCleanupDoesNotLoadStoredInputs(t *testing.T) {
 	require.NoError(t, manager.cleanup())
 	runtime.ReadMemStats(&after)
 	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(size))
-	var remaining int64
-	require.NoError(t, manager.db.Model(&asyncTask{}).Where("expired = ? OR payload IS NOT NULL", false).Count(&remaining).Error)
+	var remaining, expired int64
+	require.NoError(t, manager.db.Model(&asyncTask{}).Where("payload IS NOT NULL").Count(&remaining).Error)
 	assert.Zero(t, remaining)
+	require.NoError(t, manager.db.Model(&asyncTask{}).Where("expired = ?", true).Count(&expired).Error)
+	assert.Equal(t, int64(4), expired)
+}
+
+func TestAsyncStatusAndResultDoNotLoadStoredInputs(t *testing.T) {
+	routes := map[string]Route{"kie": {AsyncProvider: &Kie{}, Token: "key"}}
+	manager, err := openAsyncManager(AsyncConfig{Enabled: true, DataDir: filepath.Join(t.TempDir(), "tasks"), Workers: 1, MaxPending: 2, TaskTimeoutSeconds: 3600, RetentionHours: 24}, routes, &http.Client{}, time.Millisecond)
+	require.NoError(t, err)
+	defer manager.Close()
+	const size = 4 << 20
+	picture := asyncPicture(t, 64, 64)
+	key := asyncTaskKey("kie", "big")
+	require.NoError(t, manager.writeResult(key, picture))
+	require.NoError(t, manager.db.Create(&asyncTask{Key: key, JobID: "big", Route: "kie", Status: "succeeded", Payload: make([]byte, size), ResultHash: fmt.Sprintf("%x", sha256.Sum256(picture)), OutputFormat: "png"}).Error)
+	server := &Server{Routes: routes, Async: manager}
+	for _, path := range []string{"/kie/v1/image-tasks/big", "/kie/v1/image-tasks/big/result"} {
+		r := httptest.NewRequest("GET", path, nil)
+		r.Header.Set("Authorization", "Bearer key")
+		w := httptest.NewRecorder()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		server.ServeHTTP(w, r)
+		runtime.ReadMemStats(&after)
+		require.Equal(t, 200, w.Code, w.Body.String())
+		assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(size), path)
+		if strings.HasSuffix(path, "/result") {
+			assert.Equal(t, picture, w.Body.Bytes())
+		} else {
+			assert.Equal(t, "succeeded", gjson.Get(w.Body.String(), "status").String())
+		}
+	}
 }
 
 func TestSunburstAndFlareAcceptEveryResolutionWithoutDiscardingOutputOptions(t *testing.T) {
