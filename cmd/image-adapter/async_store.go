@@ -325,6 +325,10 @@ func (m *AsyncManager) runOnce(ctx context.Context) error {
 }
 
 func (m *AsyncManager) save(task *asyncTask) error {
+	// 终态只靠请求哈希保持幂等；提示词和参考图单条可达数 MB，留到过期会撑大任务库。
+	if task.Status == "succeeded" || task.Status == "failed" {
+		task.Payload = nil
+	}
 	task.UpdatedAt = time.Now().Unix()
 	return m.db.Save(task).Error
 }
@@ -560,7 +564,8 @@ func (m *AsyncManager) writeResult(key string, data []byte) error {
 func (m *AsyncManager) cleanup() error {
 	var tasks []asyncTask
 	cutoff := time.Now().Add(-time.Duration(m.config.RetentionHours) * time.Hour).Unix()
-	if err := m.db.Where("expired = ? AND updated_at < ? AND status IN ?", false, cutoff, []string{"succeeded", "failed"}).Limit(100).Find(&tasks).Error; err != nil {
+	// 只取主键：整行读取会把一批参考图原文载入内存。
+	if err := m.db.Select("key").Where("expired = ? AND updated_at < ? AND status IN ?", false, cutoff, []string{"succeeded", "failed"}).Limit(100).Find(&tasks).Error; err != nil {
 		return err
 	}
 	for _, task := range tasks {

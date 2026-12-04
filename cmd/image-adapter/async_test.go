@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -278,6 +279,11 @@ func TestAsyncDownloadRecoveryAndExpiryNeverRegenerates(t *testing.T) {
 	assert.Equal(t, "succeeded", task.Status)
 	assert.Equal(t, "1254x1254", task.ActualSize)
 	assert.Equal(t, int32(1), submits.Load())
+	// 结束后立即丢弃提示词与参考图，靠请求哈希保持幂等。
+	assert.Empty(t, task.Payload)
+	replay, e := manager.create("kie", request)
+	require.Nil(t, e)
+	assert.Equal(t, "succeeded", replay.Status)
 	require.NoError(t, manager.db.Model(task).Update("updated_at", time.Now().Add(-25*time.Hour).Unix()).Error)
 	require.NoError(t, manager.cleanup())
 	task, err = manager.get("kie", "recover")
@@ -829,6 +835,27 @@ func TestAsyncUnknownSurvivesRetentionAndRestart(t *testing.T) {
 	require.Nil(t, e)
 	assert.Equal(t, current.Key, replay.Key)
 	assert.Equal(t, "unknown", replay.Status)
+}
+
+// 升级前结束的任务仍带参考图原文；整批读进内存会超过服务上限，清理被杀后永远重来。
+func TestAsyncCleanupDoesNotLoadStoredInputs(t *testing.T) {
+	config := AsyncConfig{Enabled: true, DataDir: filepath.Join(t.TempDir(), "tasks"), Workers: 1, MaxPending: 2, TaskTimeoutSeconds: 3600, RetentionHours: 24}
+	manager, err := openAsyncManager(config, map[string]Route{}, &http.Client{}, time.Millisecond)
+	require.NoError(t, err)
+	defer manager.Close()
+	const size = 4 << 20
+	for _, key := range []string{"a", "b", "c", "d"} {
+		require.NoError(t, manager.db.Create(&asyncTask{Key: key, Status: "succeeded", Payload: make([]byte, size)}).Error)
+	}
+	require.NoError(t, manager.db.Model(&asyncTask{}).Where("1 = 1").UpdateColumn("updated_at", time.Now().Add(-25*time.Hour).Unix()).Error)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	require.NoError(t, manager.cleanup())
+	runtime.ReadMemStats(&after)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(size))
+	var remaining int64
+	require.NoError(t, manager.db.Model(&asyncTask{}).Where("expired = ? OR payload IS NOT NULL", false).Count(&remaining).Error)
+	assert.Zero(t, remaining)
 }
 
 func TestSunburstAndFlareAcceptEveryResolutionWithoutDiscardingOutputOptions(t *testing.T) {
