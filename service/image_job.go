@@ -87,18 +87,7 @@ func StartImageJobWorker() func() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(s.PollInterval)
-		defer ticker.Stop()
-		for {
-			if err := s.RunOnce(ctx); err != nil && ctx.Err() == nil {
-				common.SysError("异步图片任务推进暂时失败，等待持久任务恢复")
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-		}
+		s.Run(ctx)
 	}()
 	return func() { currentImageJobService.Store(nil); cancel(); <-done }
 }

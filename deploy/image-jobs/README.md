@@ -69,6 +69,7 @@ Kie 缺少指定输出格式、压缩、quality、蒙版以及部分比例参数
 
 - 创建先持久化不可覆盖请求文件，再在主库事务内预扣 token 和付款钱包并写入 job；同 token + client_request_id + 规范请求只返回同一 ID，变更需求返回 409。
 - worker 在主库 CAS 获取持久租约。进程中断后查原 adapter 的同一 job_id；只有 adapter 明确未受理且 retryable 才能进入备用渠道。
+- 每个网关进程 4 个 worker 并发领取，有到期任务就连续推进；推进过的任务 3 秒后到期，本步报错或结果 unknown 的任务 30 秒后到期（适配服务每次查询都读整行任务，含参考图）。额度移交恢复、日志投影和过期清理单独成环，任务步骤卡住或报错不影响它们。4 个 worker 同时卡在适配服务上时（单次请求超时 90 秒、单步最长 170 秒），其他任务仍需等待。
 - 供应商无任务 ID 且明确以 401/402/403/404/429 拒绝时可选同档备用；5xx、超时或响应丢失均保留不确定状态。有有效上游任务 ID 时始终查询该任务，不能因同时带错误码重新生成。
 - 图片完整解码、格式/透明度/实际尺寸核验通过，原子写结果文件后进入 settling；只在一次主库事务中将 reserved 转为 charged，增加成功消费统计。失败退回一次，unknown 保留 reservation 等待人工核实，不能自动再次扣费或生成。
 - APIMart 使用官方比例/档位尺寸表精确核验（4K 方图为 2880×2880）。Kie 未公布固定像素表，按保守像素下限及 1% 比例容差拒绝明显降档，并始终报告实际尺寸，不保证固定像素；1K 已测 1254×1254 文生图和 1024×1024 编辑，2K/4K 方图已测 2048×2048 / 2880×2880。Kie 其他比例仍待完整真实矩阵验收。
@@ -80,6 +81,12 @@ Kie 缺少指定输出格式、压缩、quality、蒙版以及部分比例参数
 ```sh
 go test ./model ./service ./router ./middleware ./controller -run '^TestImageJob' -count=1
 go test ./model -run 'TworkRuntime|TworkChannel|LegacyRuntime|ImageJob' -count=1
+```
+
+MySQL 上的移交事务、并发领取与结算锁顺序用一次性测试库验证（禁止指向生产库）：
+
+```sh
+NEWAPI_TEST_IMAGE_MYSQL_DSN='<测试库 DSN>' go test ./model -run '^TestImageJobAccountingMySQLTransactions$' -count=1
 ```
 
 验收必须补生产相同 MySQL/PostgreSQL 的并发事务、真实提供方、旧用户同步回归以及缓存兼容后，才可声明可上线。当前本地 SQLite/httptest 不替代真实计费和生产验收。

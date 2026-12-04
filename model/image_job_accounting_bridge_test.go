@@ -609,4 +609,6 @@ func TestImageJobAccountingMySQLTransactions(t *testing.T) {
 	t.Run("legacy_batch_failure_blocks", TestImageJobAccountingFailedLegacyBatchBlocksNewJobsAcrossRestart)
 	t.Run("worker_reconciles_without_retry", TestImageJobAccountingReconcileUnfreezesOldRequestsWithoutNewJobRetry)
 	t.Run("external_quota_sync_order", TestImageJobAccountingPreparePrecedesExternalQuotaSynchronization)
+	t.Run("claim_never_stale", TestImageJobClaimNeverReturnsAStaleCandidate)
+	t.Run("concurrent_settlement", TestImageJobConcurrentSettlementKeepsBalancesExact)
 }

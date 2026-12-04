@@ -153,6 +153,131 @@ func TestImageJobFailedSettlementReleasesOnceAndLeaseHasSingleOwner(t *testing.T
 	assert.Equal(t, 3000000, u.Quota)
 }
 
+func TestImageJobClaimNeverReturnsAStaleCandidate(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		nextPollIn int64
+		claimable  bool
+	}{{"别的 worker 推进后仍到期", 0, true}, {"别的 worker 推进后排到之后", 60, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := imageJobFixture(t)
+			job, _, err := CreateImageJob(context.Background(), a.Id, ImageJobRequest{ClientRequestID: "stale", ClientSessionID: "s", Prompt: "杯子"})
+			require.NoError(t, err)
+			now := time.Now().Unix()
+			advanced := false
+			// 在取候选与抢租约之间插入另一个 worker 的一整步：改了渠道记录又以同一状态释放。
+			require.NoError(t, DB.Callback().Query().After("gorm:query").Register("advance_between_read_and_claim", func(tx *gorm.DB) {
+				if tx.Statement.Table != "image_jobs" || advanced {
+					return
+				}
+				advanced = true
+				require.NoError(t, DB.Model(&ImageJob{}).Where("id = ?", job.ID).Updates(map[string]any{"attempted_channels": "[9126]", "next_poll_at": now + tc.nextPollIn}).Error)
+			}))
+			t.Cleanup(func() { require.NoError(t, DB.Callback().Query().Remove("advance_between_read_and_claim")) })
+			claimed, err := ClaimImageJob(context.Background(), "late-worker", now, 60)
+			require.NoError(t, err)
+			require.True(t, advanced)
+			if !tc.claimable {
+				assert.Nil(t, claimed)
+				return
+			}
+			require.NotNil(t, claimed)
+			assert.Equal(t, "[9126]", claimed.AttemptedChannels)
+			assert.Equal(t, "late-worker", claimed.LeaseOwner)
+		})
+	}
+}
+
+// 结算、重复结算、新建任务同时发生；金额锁顺序固定 token → job → 钱包。
+// SQLite 下事务串行，只验证金额；行锁与死锁由 MySQL 入口用同一用例验证。
+func TestImageJobConcurrentSettlementKeepsBalancesExact(t *testing.T) {
+	a, b := imageJobFixture(t)
+	other := User{Id: 9223, Username: "image-other", AffCode: "image-other", Status: common.UserStatusEnabled, Group: "default", Quota: 3000000}
+	require.NoError(t, DB.Create(&other).Error)
+	c := &Token{Id: 9224, UserId: other.Id, Key: "image-token-c", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 1000000, Group: "default"}
+	require.NoError(t, DB.Create(c).Error)
+	for _, token := range []*Token{b, c} {
+		for i, family := range []string{"flare", "sunburst"} {
+			require.NoError(t, DB.Create(&TokenModelChannel{TokenId: token.Id, ModelId: "twork-image-" + family + "-async", ChannelId: 9126 + i}).Error)
+		}
+	}
+	tokens := []*Token{a, b, c}
+	ctx := context.Background()
+	succeed := map[string]bool{}
+	for _, token := range tokens {
+		for i := range 4 {
+			job, _, err := CreateImageJob(ctx, token.Id, ImageJobRequest{ClientRequestID: fmt.Sprintf("old-%d", i), ClientSessionID: "s", Prompt: "杯子"})
+			require.NoError(t, err)
+			succeed[job.ID] = i%2 == 0
+			if succeed[job.ID] {
+				require.NoError(t, DB.Model(&ImageJob{}).Where("id = ?", job.ID).Updates(map[string]any{"status": "settling", "channel_id": 9126, "result_hash": "digest", "actual_size": "1024x1024", "output_format": "png", "bytes": 123}).Error)
+			}
+		}
+	}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var failures []error
+	record := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		failures = append(failures, err)
+	}
+	for worker := range 4 {
+		wg.Go(func() {
+			for {
+				job, err := ClaimImageJob(ctx, fmt.Sprintf("worker-%d", worker), time.Now().Unix(), 60)
+				if err != nil || job == nil {
+					record(err)
+					return
+				}
+				// 本用例新建的任务保持排队，只结算预置任务；租约留着避免重复领取。
+				if success, preset := succeed[job.ID]; preset {
+					record(SettleImageJob(ctx, job.ID, success, "provider_rejected", job.LeaseOwner))
+				}
+			}
+		})
+	}
+	for id, success := range succeed {
+		wg.Go(func() { record(SettleImageJob(ctx, id, success, "provider_rejected")) })
+	}
+	for _, token := range tokens {
+		wg.Go(func() {
+			for i := range 2 {
+				_, _, err := CreateImageJob(ctx, token.Id, ImageJobRequest{ClientRequestID: fmt.Sprintf("new-%d", i), ClientSessionID: "s", Prompt: "杯子"})
+				record(err)
+			}
+		})
+	}
+	wg.Wait()
+	require.Empty(t, failures)
+
+	// 每个令牌：2 笔成功扣费、2 笔失败退回、2 笔新任务仍预扣。
+	for _, token := range tokens {
+		var current Token
+		require.NoError(t, DB.First(&current, token.Id).Error)
+		assert.Equal(t, 1000000-4*150000, current.RemainQuota)
+		assert.Equal(t, 2*150000, current.UsedQuota)
+	}
+	for userID, tokenCount := range map[int]int{a.UserId: 2, other.Id: 1} {
+		var user User
+		require.NoError(t, DB.First(&user, userID).Error)
+		assert.Equal(t, 3000000-tokenCount*4*150000, user.Quota)
+		assert.Equal(t, tokenCount*2*150000, user.UsedQuota)
+		assert.Equal(t, tokenCount*2, user.RequestCount)
+	}
+	var channel Channel
+	require.NoError(t, DB.First(&channel, 9126).Error)
+	assert.Equal(t, int64(6*150000), channel.UsedQuota)
+	require.NoError(t, ProjectImageJobLogs(ctx))
+	var logs int64
+	require.NoError(t, LOG_DB.Model(&Log{}).Where("request_id LIKE ?", "imagejob_%").Count(&logs).Error)
+	assert.Equal(t, int64(6), logs)
+}
+
 func TestImageJobRuntimeNeverEntersLegacySelection(t *testing.T) {
 	a, _ := imageJobFixture(t)
 	channels, err := ImageJobChannels(context.Background(), a.Id, ImageJobRequest{Resolution: "1k", Size: "1:1", Background: "opaque"})

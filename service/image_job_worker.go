@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -26,32 +27,89 @@ type imageAdapterStatus struct {
 	ResultExpired  bool   `json:"result_expired"`
 }
 
-func (s *ImageJobService) RunOnce(ctx context.Context) error {
-	if !model.ImageJobAccountingSupported() {
-		return errors.New("异步图片金额同步暂不可用")
+const (
+	// 单步可能因适配服务卡住占用近三分钟，几个 worker 并发领取（租约防重）让其他任务照常推进。
+	// 每步可能持有数十 MB 的请求与结果，网关和适配服务内存都随并发增长，数量不宜再大。
+	imageJobWorkers = 4
+	// 失败或结果未知的任务隔这么多个轮询周期再追问：适配服务每次查询都读整行（含参考图）。
+	imageJobSlowPollRounds = 10
+)
+
+// Run 持续推进任务直到 ctx 结束。维护动作单独成环，不受任务步骤卡住或报错影响。
+func (s *ImageJobService) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	wg.Go(func() { s.maintainLoop(ctx) })
+	for range imageJobWorkers {
+		wg.Go(func() { s.work(ctx) })
 	}
-	// 即使暂无图片任务，仍恢复暂态失败的额度移交；单个主体失败不能饿死其他用户。
-	reconcileErr := model.ReconcileImageJobAccounting(ctx)
-	job, err := model.ClaimImageJob(ctx, uuid.NewString(), time.Now().Unix(), s.LeaseSeconds)
-	if err != nil {
-		return err
-	}
-	if job != nil {
-		workCtx, cancel := context.WithTimeout(ctx, time.Duration(s.LeaseSeconds-10)*time.Second)
-		err = s.advance(workCtx, job)
-		cancel()
-		_ = model.UpdateImageJobLease(ctx, job, map[string]any{"lease_owner": "", "lease_until": 0, "next_poll_at": time.Now().Add(s.PollInterval).Unix()})
-		if err != nil {
-			return err
+	wg.Wait()
+}
+
+func (s *ImageJobService) work(ctx context.Context) {
+	ticker := time.NewTicker(s.PollInterval)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		claimed, err := s.step(ctx)
+		if err != nil && ctx.Err() == nil {
+			common.SysError("异步图片任务推进暂时失败，等待持久任务恢复: " + err.Error())
+		}
+		// 领到过任务就接着领下一个到期的；推进过的任务已排到之后的周期，不会原地空转。
+		if claimed {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
 		}
 	}
-	if err := model.ProjectImageJobLogs(ctx); err != nil {
-		return err
+}
+
+func (s *ImageJobService) maintainLoop(ctx context.Context) {
+	ticker := time.NewTicker(s.PollInterval)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if err := s.maintain(ctx); err != nil && ctx.Err() == nil {
+			common.SysError("异步图片维护动作暂时失败: " + err.Error())
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
 	}
-	if err := s.cleanup(ctx); err != nil {
-		return err
+}
+
+// RunOnce 同步执行一步任务推进和一轮维护。
+func (s *ImageJobService) RunOnce(ctx context.Context) error {
+	_, stepErr := s.step(ctx)
+	return errors.Join(stepErr, s.maintain(ctx))
+}
+
+// 即使暂无图片任务，仍恢复暂态失败的额度移交；各项独立执行，一项失败不跳过其他项。
+func (s *ImageJobService) maintain(ctx context.Context) error {
+	return errors.Join(model.ReconcileImageJobAccounting(ctx), model.ProjectImageJobLogs(ctx), s.cleanup(ctx))
+}
+
+// step 领取一个到期任务并推进一步；claimed 为 false 表示没有领到任务。
+func (s *ImageJobService) step(ctx context.Context) (claimed bool, err error) {
+	if !model.ImageJobAccountingSupported() {
+		return false, errors.New("异步图片金额同步暂不可用")
 	}
-	return reconcileErr
+	job, err := model.ClaimImageJob(ctx, uuid.NewString(), time.Now().Unix(), s.LeaseSeconds)
+	if err != nil || job == nil {
+		return false, err
+	}
+	workCtx, cancel := context.WithTimeout(ctx, time.Duration(s.LeaseSeconds-10)*time.Second)
+	defer cancel()
+	err = s.advance(workCtx, job)
+	delay := s.PollInterval
+	if err != nil || job.Status == "unknown" {
+		delay *= imageJobSlowPollRounds
+	}
+	_ = model.UpdateImageJobLease(ctx, job, map[string]any{"lease_owner": "", "lease_until": 0, "next_poll_at": time.Now().Add(delay).Unix()})
+	if err != nil {
+		return true, fmt.Errorf("任务 %s: %w", job.ID, err)
+	}
+	return true, nil
 }
 
 func (s *ImageJobService) advance(ctx context.Context, job *model.ImageJob) error {
@@ -114,7 +172,6 @@ func (s *ImageJobService) advance(ctx context.Context, job *model.ImageJob) erro
 		if err = model.UpdateImageJobLease(ctx, job, map[string]any{"status": "submitting", "channel_id": channel.Id, "adapter_base_url": *channel.BaseURL, "image_provider": provider, "model_family": family, "attempted_channels": string(encoded)}); err != nil {
 			return err
 		}
-		job.Status = "submitting"
 		job.ChannelID = channel.Id
 		job.AdapterBaseURL = *channel.BaseURL
 		job.ImageProvider = provider

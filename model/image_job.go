@@ -473,14 +473,17 @@ func ClaimImageJob(ctx context.Context, owner string, now, seconds int64) (*Imag
 		return nil, err
 	}
 	for _, job := range jobs {
-		res := DB.WithContext(ctx).Model(&ImageJob{}).Where("id = ? AND lease_until <= ? AND status = ?", job.ID, now, job.Status).Updates(map[string]any{"lease_owner": owner, "lease_until": now + seconds})
+		res := DB.WithContext(ctx).Model(&ImageJob{}).Where("id = ? AND lease_until <= ? AND next_poll_at <= ? AND status = ?", job.ID, now, now, job.Status).Updates(map[string]any{"lease_owner": owner, "lease_until": now + seconds})
 		if res.Error != nil {
 			return nil, res.Error
 		}
 		if res.RowsAffected == 1 {
-			job.LeaseOwner = owner
-			job.LeaseUntil = now + seconds
-			return &job, nil
+			// 候选是领取前的快照，别的 worker 可能刚推进并释放过；持有租约后重读，避免按旧渠道记录重复提交。
+			var claimed ImageJob
+			if err := DB.WithContext(ctx).First(&claimed, "id = ?", job.ID).Error; err != nil {
+				return nil, err
+			}
+			return &claimed, nil
 		}
 	}
 	return nil, nil
@@ -493,6 +496,9 @@ func UpdateImageJobLease(ctx context.Context, job *ImageJob, fields map[string]a
 	}
 	if res.RowsAffected != 1 {
 		return ErrImageJobLease
+	}
+	if status, ok := fields["status"].(string); ok {
+		job.Status = status
 	}
 	return nil
 }
