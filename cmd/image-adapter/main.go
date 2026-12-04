@@ -25,6 +25,9 @@ import (
 
 var revision = "dev"
 
+// 监控靠启动时间变化识别进程反复重启。
+var startedAt = time.Now().Unix()
+
 type ProviderConfig struct {
 	MaxConcurrent int      `json:"max_concurrent,omitempty"`
 	MaxPerHour    int      `json:"max_per_hour,omitempty"`
@@ -160,7 +163,7 @@ func configuredServer(config Config) (*Server, error) {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
-		writeJSON(w, 200, map[string]any{"ok": true, "revision": revision, "in_flight": len(s.Slots), "requests": s.Requests.Load(), "failed": s.Failed.Load()})
+		s.serveHealth(w, r)
 		return
 	}
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
@@ -217,6 +220,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, result)
 	log.Printf("request=%d provider=%s images=%d elapsed_ms=%d", number, parts[0], len(result.Data), time.Since(started).Milliseconds())
+}
+
+// serveHealth 在启用异步任务时要求任务库在时限内可读；503 仍带版本和启动时间，监控据此判断重启。
+func (s *Server) serveHealth(w http.ResponseWriter, r *http.Request) {
+	status := http.StatusOK
+	health := map[string]any{"ok": true, "revision": revision, "started_at": startedAt, "in_flight": len(s.Slots), "requests": s.Requests.Load(), "failed": s.Failed.Load()}
+	if s.Async != nil {
+		health["task_store"] = "ok"
+		if err := s.Async.checkStore(r.Context()); err != nil {
+			status = http.StatusServiceUnavailable
+			health["ok"], health["task_store"] = false, "unavailable"
+		}
+	}
+	writeJSON(w, status, health)
 }
 
 func parseRequest(r *http.Request, edit bool) (*ImageRequest, *APIError) {

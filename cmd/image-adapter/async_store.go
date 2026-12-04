@@ -185,6 +185,16 @@ func (m *AsyncManager) Close() error {
 	return m.closeErr
 }
 
+// 任务库只有一个连接，被长操作占住时创建和查询任务都会卡住。
+const taskStoreCheckTimeout = 3 * time.Second
+
+func (m *AsyncManager) checkStore(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, taskStoreCheckTimeout)
+	defer cancel()
+	var tasks []asyncTask
+	return m.db.WithContext(ctx).Select("key").Limit(1).Find(&tasks).Error
+}
+
 func asyncTaskKey(route, id string) string {
 	sum := sha256.Sum256([]byte(route + "\x00" + id))
 	return fmt.Sprintf("%x", sum)

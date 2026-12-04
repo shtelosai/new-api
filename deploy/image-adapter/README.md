@@ -36,7 +36,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
 
 制品安装到 `/opt/twork-image-adapter/releases/<revision>/`，`current` 指向该版本。复制本目录配置到 `/etc/twork-image-adapter/config.json`（不含凭据、0644）；由 root 建立 `/etc/twork-image-adapter/service.env`（0600），设置配置引用的两个环境变量。内部令牌使用独立随机值，New API 渠道 key 填该内部令牌，上游 key 只留在服务环境。
 
-安装本目录 systemd unit，`daemon-reload` 后仅启动 `image-adapter.service`；不重启其他服务。只监听 loopback、RFC1918 或 Tailscale CGNAT 地址，不开公网端口。生产示例部署在现有新加坡 sg-ecs 节点，监听 Tailscale `100.88.103.99:8320`；上海节点直连供应商存在异常解析和 TLS 重置，不应固定供应商 IP 或修改宿主机全局 DNS。健康检查 `GET /healthz` 返回 revision、在途数和计数。更新本服务时 SIGTERM 关闭接入并等待最多 280 秒排空，systemd 停止预算 300 秒。
+安装本目录 systemd unit，`daemon-reload` 后仅启动 `image-adapter.service`；不重启其他服务。只监听 loopback、RFC1918 或 Tailscale CGNAT 地址，不开公网端口。生产示例部署在现有新加坡 sg-ecs 节点，监听 Tailscale `100.88.103.99:8320`；上海节点直连供应商存在异常解析和 TLS 重置，不应固定供应商 IP 或修改宿主机全局 DNS。健康检查 `GET /healthz` 返回 revision、进程启动时间 `started_at`、在途数和计数；启用异步任务时还要求任务库 3 秒内可读，读不到返回 503、`ok=false`、`task_store=unavailable`（监控靠它和 `started_at` 变化发现卡死与反复重启）。更新本服务时 SIGTERM 关闭接入并等待最多 280 秒排空，systemd 停止预算 300 秒。
 
 首次上线新版持久任务可使用 `image-adapter-async.service` 单独监听 `100.88.103.99:8321`；独立 `/etc/twork-image-adapter-async/` 配置与 `/var/lib/twork-image-adapter-async/` 状态目录。旧 8320 同步服务继续运行，新四渠道只指向 8321，无需打断旧生图请求。异步 unknown 任务不按终态保留期清理，须核实受理及费用后再处理。
 

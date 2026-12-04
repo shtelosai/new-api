@@ -870,3 +870,42 @@ func TestSunburstAndFlareAcceptEveryResolutionWithoutDiscardingOutputOptions(t *
 		}
 	}
 }
+
+func TestHealthzReflectsTaskStoreReadability(t *testing.T) {
+	manager, err := openAsyncManager(AsyncConfig{Enabled: true, DataDir: filepath.Join(t.TempDir(), "tasks"), Workers: 1, MaxPending: 1, TaskTimeoutSeconds: 3600, RetentionHours: 24}, map[string]Route{}, resultClient(), time.Millisecond)
+	require.NoError(t, err)
+	defer manager.Close()
+	server := &Server{Slots: make(chan struct{}, 1), Async: manager}
+	healthz := func() *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		return w
+	}
+
+	w := healthz()
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.True(t, gjson.Get(w.Body.String(), "ok").Bool())
+	assert.Equal(t, "ok", gjson.Get(w.Body.String(), "task_store").String())
+	assert.Positive(t, gjson.Get(w.Body.String(), "started_at").Int())
+
+	// 占住唯一连接，模拟清理等长操作。
+	busy := manager.db.Begin()
+	require.NoError(t, busy.Error)
+	began := time.Now()
+	w = healthz()
+	assert.Less(t, time.Since(began), taskStoreCheckTimeout+2*time.Second)
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	assert.False(t, gjson.Get(w.Body.String(), "ok").Bool())
+	assert.Equal(t, "unavailable", gjson.Get(w.Body.String(), "task_store").String())
+	assert.Positive(t, gjson.Get(w.Body.String(), "started_at").Int())
+
+	require.NoError(t, busy.Rollback().Error)
+	assert.Equal(t, http.StatusOK, healthz().Code)
+}
+
+func TestHealthzWithoutAsyncTasksDoesNotReportTaskStore(t *testing.T) {
+	w := httptest.NewRecorder()
+	(&Server{Slots: make(chan struct{}, 1)}).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.False(t, gjson.Get(w.Body.String(), "task_store").Exists())
+}
