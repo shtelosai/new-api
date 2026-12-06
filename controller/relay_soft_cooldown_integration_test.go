@@ -231,6 +231,7 @@ func runClaudeRelayThroughDistribute(
 	t *testing.T,
 	modelName string,
 	affinityKey string,
+	errorBody string,
 	statusForHost func(string) int,
 ) (*httptest.ResponseRecorder, []string, map[string]interface{}) {
 	t.Helper()
@@ -244,7 +245,10 @@ func runClaudeRelayThroughDistribute(
 	httpClient.Transport = relayRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		requestedHosts = append(requestedHosts, req.URL.Host)
 		status := statusForHost(req.URL.Host)
-		body := `{"type":"error","error":{"type":"overloaded_error","message":"upstream service overloaded"}}`
+		body := errorBody
+		if body == "" {
+			body = `{"type":"error","error":{"type":"overloaded_error","message":"upstream service overloaded"}}`
+		}
 		if status == http.StatusOK {
 			body = `{"id":"msg_integration","type":"message","role":"assistant","model":"claude-test","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}`
 		}
@@ -369,7 +373,7 @@ func TestRelayCountsSuccessAfterCoolingAffinityIsCleared(t *testing.T) {
 		"outcome": service.SoftFailoverOutcomeSameRequestSuccess,
 	})
 
-	w, requestedHosts, adminInfo := runClaudeRelayThroughDistribute(t, modelName, affinityKey, func(host string) int {
+	w, requestedHosts, adminInfo := runClaudeRelayThroughDistribute(t, modelName, affinityKey, "", func(host string) int {
 		if host == "channel-9701.test" {
 			return http.StatusOK
 		}
@@ -401,7 +405,7 @@ func TestDistributeRelaySoftFailureFailoverRebindsAffinity(t *testing.T) {
 		"outcome": service.SoftFailoverOutcomeSameRequestSuccess,
 	})
 
-	w, requestedHosts, adminInfo := runClaudeRelayThroughDistribute(t, modelName, affinityKey, func(host string) int {
+	w, requestedHosts, adminInfo := runClaudeRelayThroughDistribute(t, modelName, affinityKey, "", func(host string) int {
 		if host == "channel-9700.test" {
 			return 529
 		}
@@ -429,4 +433,28 @@ func TestDistributeRelaySoftFailureFailoverRebindsAffinity(t *testing.T) {
 	assert.Equal(t, outcomeBefore+1, gatheredCounterValue(t, "newapi_channel_soft_failover_total", map[string]string{
 		"outcome": service.SoftFailoverOutcomeSameRequestSuccess,
 	}))
+}
+
+func TestDistributeUpstreamRequestRejectionFailsOverWithoutCoolingChannel(t *testing.T) {
+	modelName := uniqueRelaySoftCooldownModelName("claude-request-rejection")
+	affinityKey := "request-rejection-failover"
+	channels := setupRelaySoftCooldownChannels(t, modelName, 2, 3, 5)
+	configureClaudeAffinityForRelayTest(t)
+	seedClaudeAffinityForRelayTest(t, modelName, affinityKey, channels[0].Id)
+	// 生产原文：上游只封这段对话，渠道本身对其他请求照常可用。
+	rejection := `{"type":"error","error":{"type":"permission_error","message":"已拦截（Key 有效，无需重新登录）：这段对话中有请求被上游模型拒绝，此后 1 小时内这段对话的后续请求都会被拦截，不计费。开新对话即可继续，不属于违规。 | Blocked (your API key is valid; no need to log in again): The upstream model refused a request in this conversation. Further requests in this conversation are blocked for 1 hour after that refusal; start a new conversation to continue."}}`
+
+	w, requestedHosts, _ := runClaudeRelayThroughDistribute(t, modelName, affinityKey, rejection, func(host string) int {
+		if host == "channel-9700.test" {
+			return http.StatusForbidden
+		}
+		return http.StatusOK
+	})
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, []string{"channel-9700.test", "channel-9701.test"}, requestedHosts)
+	// 这段对话改走成功的渠道，原渠道不冷却，其他用户照常用。
+	assertClaudeAffinityChannelForRelayTest(t, modelName, affinityKey, channels[1].Id)
+	_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
+	assert.False(t, cooling)
 }

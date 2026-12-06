@@ -62,6 +62,9 @@ var requestSpecificFailureFragments = []string{
 var upstreamRequestRejectionFragments = []string{
 	"identical to one the upstream model refused",
 	"refused a request in this conversation",
+	"7 天内拒绝过的请求完全相同",
+	"这段对话中有请求被上游模型拒绝",
+	"在这段对话里拒绝了回答",
 }
 
 // IsUpstreamRequestRejection 判断上游是否只拒绝了这一条请求或这段对话：照常换渠道重试，但不冷却、不禁用渠道。

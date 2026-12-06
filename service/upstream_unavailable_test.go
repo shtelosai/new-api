@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -110,29 +111,33 @@ func TestUpstreamRequestRejectionFailsOverWithoutDisablingChannel(t *testing.T) 
 	}
 
 	// 生产日志原文（P-000020 等）：上游只拦这一条请求或这段对话，换个渠道就可能过，渠道本身没坏。
-	requestScoped := map[string]string{
-		"7 天内被拒过的相同请求":    "已拦截（Key 有效，无需重新登录）：这条请求与上游模型在 7 天内拒绝过的请求完全相同，原样重发会再次被拒，不计费。修改内容或跳过这一条即可，不属于违规。 | Blocked (your API key is valid; no need to log in again): This request is identical to one the upstream model refused within the last 7 days. Resending it unchanged will be refused again; change the content or skip this item.",
-		"对话里有请求被拒后封 1 小时": "已拦截（Key 有效，无需重新登录）：这段对话中有请求被上游模型拒绝，此后 1 小时内这段对话的后续请求都会被拦截，不计费。开新对话即可继续，不属于违规。 | Blocked (your API key is valid; no need to log in again): The upstream model refused a request in this conversation. Further requests in this conversation are blocked for 1 hour after that refusal; start a new conversation to continue.",
-		"对话里拒绝了回答":        "已拦截（Key 有效，无需重新登录）：Claude / OpenAI 在这段对话里拒绝了回答，这段对话暂时不能再接着发（不计费）。开一段新对话就行，不算违规。 | Blocked (your API key is valid; no need to log in again): Claude / OpenAI refused a request in this conversation. Further requests in this conversation are blocked for 1 hour after that refusal; start a new conversation to continue.",
+	requestScoped := []struct{ name, message string }{
+		{"7 天内被拒过的相同请求", "已拦截（Key 有效，无需重新登录）：这条请求与上游模型在 7 天内拒绝过的请求完全相同，原样重发会再次被拒，不计费。修改内容或跳过这一条即可，不属于违规。 | Blocked (your API key is valid; no need to log in again): This request is identical to one the upstream model refused within the last 7 days. Resending it unchanged will be refused again; change the content or skip this item."},
+		{"对话里有请求被拒后封 1 小时", "已拦截（Key 有效，无需重新登录）：这段对话中有请求被上游模型拒绝，此后 1 小时内这段对话的后续请求都会被拦截，不计费。开新对话即可继续，不属于违规。 | Blocked (your API key is valid; no need to log in again): The upstream model refused a request in this conversation. Further requests in this conversation are blocked for 1 hour after that refusal; start a new conversation to continue."},
+		{"对话里拒绝了回答", "已拦截（Key 有效，无需重新登录）：Claude / OpenAI 在这段对话里拒绝了回答，这段对话暂时不能再接着发（不计费）。开一段新对话就行，不算违规。 | Blocked (your API key is valid; no need to log in again): Claude / OpenAI refused a request in this conversation. Further requests in this conversation are blocked for 1 hour after that refusal; start a new conversation to continue."},
 	}
-	for name, message := range requestScoped {
-		t.Run(name, func(t *testing.T) {
-			err := derouterBlock(message)
-			assert.True(t, IsChannelSideFailure(err), "仍换渠道重试")
-			assert.False(t, ShouldEscalateChannelFailure(err, 0))
-			assert.False(t, ShouldEscalateChannelFailure(err, ChannelCooldownStrikesBeforeDisable))
-			assert.False(t, ShouldDisableChannel(err))
+	for _, tt := range requestScoped {
+		t.Run(tt.name, func(t *testing.T) {
+			// 原文中文在前；中间环节截掉英文半句时也要认得出。
+			chineseOnly, _, _ := strings.Cut(tt.message, " | ")
+			for _, message := range []string{tt.message, chineseOnly} {
+				err := derouterBlock(message)
+				assert.True(t, IsChannelSideFailure(err), "仍换渠道重试")
+				assert.False(t, ShouldEscalateChannelFailure(err, 0))
+				assert.False(t, ShouldEscalateChannelFailure(err, ChannelCooldownStrikesBeforeDisable))
+				assert.False(t, ShouldDisableChannel(err))
+			}
 		})
 	}
 
 	// 按 Key 或客户端整体拦截：这个渠道对所有请求都接不了（12-04 渠道 269 成功数归零），照旧禁用。
-	channelWide := map[string]string{
-		"Key 在该模型上被封":         "已拦截（Key 有效，无需重新登录）：此 Key 下未带终端用户标识（X-End-User 请求头）的请求在 claude-haiku-5-5 上多次被上游拒绝，该 Key 在此模型上已被停用，不会自动解除。",
-		"只接受 Claude Code 客户端": "已拦截（Key 有效，无需重新登录）：Claude 模型目前只接受 Claude Code 这类客户端发来的请求。 | Blocked (your API key is valid; no need to log in again): Claude models currently accept requests only from clients such as Claude Code.",
+	channelWide := []struct{ name, message string }{
+		{"Key 在该模型上被封", "已拦截（Key 有效，无需重新登录）：此 Key 下未带终端用户标识（X-End-User 请求头）的请求在 claude-haiku-5-5 上多次被上游拒绝，该 Key 在此模型上已被停用，不会自动解除。"},
+		{"只接受 Claude Code 客户端", "已拦截（Key 有效，无需重新登录）：Claude 模型目前只接受 Claude Code 这类客户端发来的请求。 | Blocked (your API key is valid; no need to log in again): Claude models currently accept requests only from clients such as Claude Code."},
 	}
-	for name, message := range channelWide {
-		t.Run(name, func(t *testing.T) {
-			err := derouterBlock(message)
+	for _, tt := range channelWide {
+		t.Run(tt.name, func(t *testing.T) {
+			err := derouterBlock(tt.message)
 			assert.True(t, ShouldEscalateChannelFailure(err, 0))
 			assert.True(t, ShouldDisableChannel(err))
 		})
