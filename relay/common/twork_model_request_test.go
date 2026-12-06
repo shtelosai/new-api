@@ -271,3 +271,104 @@ func TestTworkChatStreamShouldRequestUsageWhenClientOmitsStreamOptions(t *testin
 	adaptTworkChatRequest(body, &RelayInfo{ChannelMeta: &ChannelMeta{UpstreamModelName: "glm-5.3"}}, "")
 	assert.NotContains(t, body, "stream_options")
 }
+
+func TestTworkResponsesDeepSeekOfficialReasoningText(t *testing.T) {
+	const (
+		deepseekBaseURL = "https://api.deepseek.com"
+		bailianBaseURL  = "https://ws-x.cn-beijing.maas.aliyuncs.com/compatible-mode"
+	)
+	currentTurnInput := `{
+		"model":"deepseek-flash",
+		"input":[
+			{"role":"user","content":"查一下状态"},
+			{"type":"reasoning","id":"rs_1","encrypted_content":"x","summary":[{"type":"summary_text","text":"s"}],"content":[{"type":"reasoning_text","text":"think"}],"status":"completed"},
+			{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{}"},
+			{"type":"function_call_output","call_id":"call_1","output":"ok"}
+		]
+	}`
+
+	for _, tc := range []struct {
+		name    string
+		baseURL string
+		raw     string
+		want    []any
+	}{
+		{
+			name:    "deepseek_official_keeps_current_turn_reasoning_text",
+			baseURL: deepseekBaseURL,
+			raw:     currentTurnInput,
+			want: []any{
+				map[string]any{"role": "user", "content": "查一下状态"},
+				map[string]any{
+					"type":    "reasoning",
+					"summary": []any{},
+					"content": []any{map[string]any{"type": "reasoning_text", "text": "think"}},
+				},
+				map[string]any{"type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{}"},
+				map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+			},
+		},
+		{
+			name:    "deepseek_official_drops_previous_turn_reasoning",
+			baseURL: deepseekBaseURL,
+			raw: `{
+				"model":"deepseek-flash",
+				"input":[
+					{"role":"user","content":"第一轮问题"},
+					{"type":"reasoning","id":"rs_old","encrypted_content":"x","summary":[{"type":"summary_text","text":"s"}],"content":[{"type":"reasoning_text","text":"old think"}],"status":"completed"},
+					{"type":"message","role":"assistant","content":[{"type":"output_text","text":"第一轮回答"}]},
+					{"type":"message","role":"user","content":[{"type":"input_text","text":"第二轮问题"}]}
+				]
+			}`,
+			want: []any{
+				map[string]any{"role": "user", "content": "第一轮问题"},
+				map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "第一轮回答"}}},
+				map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "第二轮问题"}}},
+			},
+		},
+		{
+			name:    "deepseek_official_drops_reasoning_without_nonempty_reasoning_text",
+			baseURL: deepseekBaseURL,
+			raw: `{
+				"model":"deepseek-flash",
+				"input":[
+					{"role":"user","content":"查一下状态"},
+					{"type":"reasoning","id":"rs_1","encrypted_content":"x","summary":[{"type":"summary_text","text":"s"}],"status":"completed"},
+					{"type":"reasoning","id":"rs_2","content":[{"type":"reasoning_text","text":""}],"status":"completed"},
+					{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{}"},
+					{"type":"function_call_output","call_id":"call_1","output":"ok"}
+				]
+			}`,
+			want: []any{
+				map[string]any{"role": "user", "content": "查一下状态"},
+				map[string]any{"type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{}"},
+				map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+			},
+		},
+		{
+			name:    "bailian_drops_reasoning_unchanged",
+			baseURL: bailianBaseURL,
+			raw:     currentTurnInput,
+			want: []any{
+				map[string]any{"role": "user", "content": "查一下状态"},
+				map[string]any{"type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{}"},
+				map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			common.SetContextKey(c, constant.ContextKeyTworkOMPVersion, "18.14.2")
+			c.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(tc.raw))
+			data, err := BuildTworkModelRequest(c, &RelayInfo{ChannelMeta: &ChannelMeta{
+				UpstreamModelName: "deepseek-reasoner",
+				ChannelBaseUrl:    tc.baseURL,
+				ChannelSetting:    dto.ChannelSettings{TworkWireAPI: "responses"},
+			}})
+			require.NoError(t, err)
+			var body map[string]any
+			require.NoError(t, common.Unmarshal(data, &body))
+			assert.Equal(t, tc.want, body["input"])
+		})
+	}
+}
