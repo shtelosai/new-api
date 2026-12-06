@@ -473,17 +473,22 @@ func ClaimImageJob(ctx context.Context, owner string, now, seconds int64) (*Imag
 		return nil, err
 	}
 	for _, job := range jobs {
-		res := DB.WithContext(ctx).Model(&ImageJob{}).Where("id = ? AND lease_until <= ? AND next_poll_at <= ? AND status = ?", job.ID, now, now, job.Status).Updates(map[string]any{"lease_owner": owner, "lease_until": now + seconds})
-		if res.Error != nil {
-			return nil, res.Error
-		}
-		if res.RowsAffected == 1 {
-			// 候选是领取前的快照，别的 worker 可能刚推进并释放过；持有租约后重读，避免按旧渠道记录重复提交。
-			var claimed ImageJob
-			if err := DB.WithContext(ctx).First(&claimed, "id = ?", job.ID).Error; err != nil {
-				return nil, err
+		var claimed *ImageJob
+		err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			res := tx.Model(&ImageJob{}).Where("id = ? AND lease_until <= ? AND next_poll_at <= ? AND status = ?", job.ID, now, now, job.Status).Updates(map[string]any{"lease_owner": owner, "lease_until": now + seconds})
+			if res.Error != nil || res.RowsAffected != 1 {
+				return res.Error
 			}
-			return &claimed, nil
+			// 候选是领取前的快照，别的 worker 可能刚推进并释放过；持有租约后重读，避免按旧渠道记录重复提交。
+			// 重读与抢租约同在一个事务里：读写分离的集群地址会把事务外的读分到只读节点，读到抢租约之前的旧行。
+			claimed = &ImageJob{}
+			return tx.First(claimed, "id = ?", job.ID).Error
+		})
+		if err != nil {
+			return nil, err
+		}
+		if claimed != nil {
+			return claimed, nil
 		}
 	}
 	return nil, nil
