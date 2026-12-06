@@ -2,6 +2,8 @@ package common
 
 import (
 	"errors"
+	"net/url"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
@@ -16,6 +18,12 @@ var ErrTworkStatefulHistory = errors.New("模型级请求必须携带完整公�
 
 func IsTworkModelRoute(c *gin.Context) bool {
 	return common.GetContextKeyString(c, constant.ContextKeyTworkRouteModel) != ""
+}
+
+// DeepSeek 官方 Responses API 只按自己生成的 call_id 服务端恢复思考，工具轮中途跨渠道切入时要求回传当前轮明文 reasoning_text。
+func deepSeekOfficialRequiresCurrentTurnReasoningText(baseURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	return err == nil && strings.EqualFold(parsed.Hostname(), "api.deepseek.com")
 }
 
 // 每次从原始请求重建，避免上一渠道的映射、思考格式或覆盖参数污染下一次尝试。
@@ -52,13 +60,51 @@ func BuildTworkModelRequest(c *gin.Context, info *RelayInfo) ([]byte, error) {
 		}
 		// 原生加密思考和响应 ID 只属于原渠道；公开消息及工具调用配对仍保留。
 		if input, ok := body["input"].([]any); ok {
+			keepCurrentTurnReasoning := deepSeekOfficialRequiresCurrentTurnReasoningText(info.ChannelBaseUrl)
+			lastUserIndex := -1
+			if keepCurrentTurnReasoning {
+				for i, value := range input {
+					item, ok := value.(map[string]any)
+					if !ok || item["role"] != "user" {
+						continue
+					}
+					itemType, hasType := item["type"]
+					if !hasType || itemType == nil || itemType == "" || itemType == "message" {
+						lastUserIndex = i
+					}
+				}
+			}
 			filtered := make([]any, 0, len(input))
-			for _, value := range input {
+			for i, value := range input {
 				if item, ok := value.(map[string]any); ok {
 					if item["type"] == "item_reference" || item["type"] == "compaction" {
 						return nil, ErrTworkStatefulHistory
 					}
 					if item["type"] == "reasoning" {
+						// DeepSeek 官方只按自己生成的 call_id 服务端恢复思考；工具轮中途跨渠道切换后
+						// 必须回传当前轮明文 reasoning_text（去掉渠道专属字段），否则报 400；
+						// 已完成的更早轮次不要求回传，带上还会多算输入 token，继续丢弃。
+						if keepCurrentTurnReasoning && i > lastUserIndex {
+							content, _ := item["content"].([]any)
+							parts := make([]any, 0, len(content))
+							for _, entry := range content {
+								part, ok := entry.(map[string]any)
+								if !ok || part["type"] != "reasoning_text" {
+									continue
+								}
+								if text, ok := part["text"].(string); ok && text != "" {
+									parts = append(parts, map[string]any{"type": "reasoning_text", "text": text})
+								}
+							}
+							if len(parts) > 0 {
+								filtered = append(filtered, map[string]any{
+									"type":    "reasoning",
+									"summary": []any{},
+									"content": parts,
+								})
+							}
+							continue
+						}
 						// Pi 1.0 / 1.1 保留可移植的明文摘要；渠道签名、密文及恢复状态仍不回放。
 						// OMP 不回放：摘要改写成助手发言后，模型会把它当成自己对用户说过的话，长任务里照样把英文思考写进正文。
 						if version == "1.0.0" || version == "1.1.0" {

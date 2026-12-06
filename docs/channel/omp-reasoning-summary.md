@@ -37,3 +37,13 @@ go test ./relay/common/ ./relay/ ./dto/ ./middleware/ -count=1
 - 仍有残留：4 段过程正文里有 2 句英文短句，都紧跟在同一次回复的英文思考之后，像是把刚想的话转述出来。这是单次回复内的语言惯性，历史里已没有思考可模仿，网关层管不到；如需再压，只能在客户端系统提示词里要求「工具调用之间的简短说明也用用户的语言」。
 - 发布及回滚材料：服务器 `/www/twork/releases/omp-claude-thinking-drop-20261111-9b2b26c3b/`，回滚入口 `rollback/release-when-quiet.py`（回到 4dd1639d8，同样等零在途，不设凌晨截止），回退镜像 `new-api:omp-claude-thinking-rollback-9b2b26c3b`。
 - 上线时进行中的长对话会有一次缓存未命中；已漏出英文的旧对话建议新开对话。
+
+## 2026-12-06 例外：DeepSeek 官方 Responses 当前轮 `reasoning_text`（监控台账 #28）
+
+- 现象：OMP 模型级 `/v1/responses` 请求（如 `deepseek-flash`）在工具调用轮中途从其他渠道（如阿里云百炼）故障切换到 DeepSeek 官方渠道（`https://api.deepseek.com`）时，上游返回 400 ``The `reasoning_text` in the thinking mode must be passed back to the API.``。
+- 原因：DeepSeek 官方只按自己生成的 `call_id` 在服务端恢复思考；跨渠道切换后 `call_id` 属于原渠道，上游无法自行恢复，而网关先前把 OMP 的所有 `reasoning` 项一并丢弃。
+- 规则：当目标渠道 `ChannelBaseUrl` 的主机名为 `api.deepseek.com`（不区分大小写）时，在 `BuildTworkModelRequest` 的 Responses 分支对所有客户端版本（OMP 与 Pi）先于 Pi 1.0 / 1.1 摘要回退生效：
+  - 最后一条用户消息（`role == "user"` 且 `type` 缺省或为 `"message"`，`function_call_output` 不计）之后的 `reasoning` 项，提取非空 `reasoning_text` 片段改写为可移植形式 `{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":...}]}`（不含 `id`、`encrypted_content`、`status`）；若没有非空 `reasoning_text` 则丢弃。
+  - 最后一条用户消息之前（已完成旧轮次）的 `reasoning` 项不要求回传，带上会多计输入 token，按既有规则继续处理（OMP 丢弃）。
+  - 非 DeepSeek 官方渠道（如百炼）行为不变。
+- 回归测试：`relay/common/twork_model_request_test.go` 中的 `TestTworkResponsesDeepSeekOfficialReasoningText`。
