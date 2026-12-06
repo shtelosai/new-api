@@ -9,11 +9,13 @@ import (
 	"gorm.io/gorm"
 	"image"
 	"image/png"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -186,6 +188,35 @@ func TestImageJobClaimNeverReturnsAStaleCandidate(t *testing.T) {
 			assert.Equal(t, "late-worker", claimed.LeaseOwner)
 		})
 	}
+}
+
+// 生产库走读写分离：事务外的普通读可能落到只读节点、读到抢租约之前的旧行。
+// 领取后返回的任务必须是主库上的最新状态，否则后续按租约写入全部失败、租约白占。
+func TestImageJobClaimReadsBackOnPrimaryUnderReadWriteSplitting(t *testing.T) {
+	a, _ := imageJobFixture(t)
+	job, _, err := CreateImageJob(context.Background(), a.Id, ImageJobRequest{ClientRequestID: "split", ClientSessionID: "s", Prompt: "杯子"})
+	require.NoError(t, err)
+	replica, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "replica.db")), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, replica.AutoMigrate(&ImageJob{}))
+	var before ImageJob
+	require.NoError(t, DB.First(&before, "id = ?", job.ID).Error)
+	require.NoError(t, replica.Create(&before).Error)
+
+	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register("route_reads_to_replica", func(tx *gorm.DB) {
+		if _, inTransaction := tx.Statement.ConnPool.(gorm.TxCommitter); tx.Statement.Table == "image_jobs" && !inTransaction {
+			tx.Statement.ConnPool = replica.ConnPool
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, DB.Callback().Query().Remove("route_reads_to_replica")) })
+
+	now := time.Now().Unix()
+	claimed, err := ClaimImageJob(context.Background(), "worker-x", now, 60)
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	assert.Equal(t, "worker-x", claimed.LeaseOwner)
+	assert.Equal(t, now+60, claimed.LeaseUntil)
+	require.NoError(t, UpdateImageJobLease(context.Background(), claimed, map[string]any{"next_poll_at": now + 3}), "领到的租约应能继续写入")
 }
 
 // 结算、重复结算、新建任务同时发生；金额锁顺序固定 token → job → 钱包。
