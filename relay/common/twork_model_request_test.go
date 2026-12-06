@@ -372,3 +372,87 @@ func TestTworkResponsesDeepSeekOfficialReasoningText(t *testing.T) {
 		})
 	}
 }
+
+func TestTworkResponsesRetryFromBailianToDeepSeekOfficialRebuildsReasoning(t *testing.T) {
+	const (
+		bailianBaseURL  = "https://ws-x.cn-beijing.maas.aliyuncs.com/compatible-mode"
+		deepseekBaseURL = "https://api.deepseek.com"
+	)
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(c, constant.ContextKeyTworkOMPVersion, "18.14.2")
+	c.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{
+		"model":"deepseek-flash",
+		"input":[
+			{"role":"user","content":"第一轮问题"},
+			{"type":"reasoning","id":"rs_old","encrypted_content":"old_enc","summary":[{"type":"summary_text","text":"old_s"}],"content":[{"type":"reasoning_text","text":"old"}],"status":"completed"},
+			{"type":"message","role":"assistant","content":[{"type":"output_text","text":"第一轮回答"}]},
+			{"type":"message","role":"user","content":[{"type":"input_text","text":"第二轮问题"}]},
+			{"type":"reasoning","id":"rs_a","content":[{"type":"reasoning_text","text":"a"}],"status":"completed"},
+			{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"path\":\"a.txt\"}"},
+			{"type":"function_call_output","call_id":"call_1","output":"ok1"},
+			{"type":"reasoning","id":"rs_b","encrypted_content":"enc_b","summary":[{"type":"summary_text","text":"sb"}],"content":[{"type":"reasoning_text","text":"b"}],"status":"completed"},
+			{"type":"function_call","id":"fc_2","call_id":"call_2","name":"write","arguments":"{\"path\":\"b.txt\"}"},
+			{"type":"function_call_output","call_id":"call_2","output":"ok2"}
+		]
+	}`))
+
+	bailianInfo := &RelayInfo{ChannelMeta: &ChannelMeta{
+		UpstreamModelName: "deepseek-v3.2",
+		ChannelBaseUrl:    bailianBaseURL,
+		ChannelSetting:    dto.ChannelSettings{TworkWireAPI: "responses"},
+	}}
+	deepseekInfo := &RelayInfo{ChannelMeta: &ChannelMeta{
+		UpstreamModelName: "deepseek-reasoner",
+		ChannelBaseUrl:    deepseekBaseURL,
+		ChannelSetting:    dto.ChannelSettings{TworkWireAPI: "responses"},
+	}}
+
+	wantBailianInput := []any{
+		map[string]any{"role": "user", "content": "第一轮问题"},
+		map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "第一轮回答"}}},
+		map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "第二轮问题"}}},
+		map[string]any{"type": "function_call", "call_id": "call_1", "name": "read", "arguments": `{"path":"a.txt"}`},
+		map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "ok1"},
+		map[string]any{"type": "function_call", "call_id": "call_2", "name": "write", "arguments": `{"path":"b.txt"}`},
+		map[string]any{"type": "function_call_output", "call_id": "call_2", "output": "ok2"},
+	}
+	wantDeepSeekInput := []any{
+		map[string]any{"role": "user", "content": "第一轮问题"},
+		map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "第一轮回答"}}},
+		map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "第二轮问题"}}},
+		map[string]any{
+			"type":    "reasoning",
+			"summary": []any{},
+			"content": []any{map[string]any{"type": "reasoning_text", "text": "a"}},
+		},
+		map[string]any{"type": "function_call", "call_id": "call_1", "name": "read", "arguments": `{"path":"a.txt"}`},
+		map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "ok1"},
+		map[string]any{
+			"type":    "reasoning",
+			"summary": []any{},
+			"content": []any{map[string]any{"type": "reasoning_text", "text": "b"}},
+		},
+		map[string]any{"type": "function_call", "call_id": "call_2", "name": "write", "arguments": `{"path":"b.txt"}`},
+		map[string]any{"type": "function_call_output", "call_id": "call_2", "output": "ok2"},
+	}
+
+	firstData, err := BuildTworkModelRequest(c, bailianInfo)
+	require.NoError(t, err)
+	var firstBody map[string]any
+	require.NoError(t, common.Unmarshal(firstData, &firstBody))
+	assert.Equal(t, wantBailianInput, firstBody["input"])
+
+	secondData, err := BuildTworkModelRequest(c, deepseekInfo)
+	require.NoError(t, err)
+	var secondBody map[string]any
+	require.NoError(t, common.Unmarshal(secondData, &secondBody))
+	assert.Equal(t, wantDeepSeekInput, secondBody["input"])
+
+	thirdData, err := BuildTworkModelRequest(c, bailianInfo)
+	require.NoError(t, err)
+	var thirdBody map[string]any
+	require.NoError(t, common.Unmarshal(thirdData, &thirdBody))
+	assert.Equal(t, wantBailianInput, firstBody["input"])
+	assert.Equal(t, firstBody["input"], thirdBody["input"])
+}

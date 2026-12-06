@@ -124,7 +124,7 @@ Do NOT directly import or call `encoding/json` in business code. `json.RawMessag
 - v3 模型级请求必须声明正式版 `>=4.0.0`、`model-routes-v3`、Pi 和匹配 wire API，禁止同时固定渠道。每次尝试直查正式 Token 模型/渠道授权、启用状态、模型禁用及协议，过滤先于优先级/权重；粘性也不能越过此候选集，重试排除已失败渠道。
 - 模型级请求每次从原始公开历史重建映射和 Pi 兼容参数，保留已有 OpenAI/原生渠道转换与参数覆盖；禁止携带渠道专属历史引用、恢复 ID 或加密压缩。兼容快照来自锁定 Pi SDK，同步脚本位于 Twork `packages/shared/scripts/sync-pi-gateway-compatibility.ts`。
 - Responses 历史里的推理摘要（`summary_text`）只对 Pi 1.0 / 1.1 回退为助手文本；OMP 整项丢弃，不得改写成 `role=assistant` 发言——模型会当成自己对用户说过的话，长任务里照样把英文思考写进正文（2026-10-28 Twork 飞书 #44）。
-- 目标上游为 DeepSeek 官方（`ChannelBaseUrl` 主机为 `api.deepseek.com`）的 Responses 模型级请求（不区分 OMP/Pi 版本），在最后一条用户消息之后的 `reasoning` 项保留可移植形式（仅非空 `reasoning_text` 与 `summary: []`，去掉 `id`/`encrypted_content`/`status`），无非空 `reasoning_text` 则丢弃。DeepSeek 官方只按自身 `call_id` 在服务端恢复思考，工具轮中途跨渠道切换缺明文会报 400；更早已完成轮次不要求回传且会多算输入 token，继续丢弃（2026-12-06 Twork 监控台账 #28）。
+- 目标上游为 DeepSeek 官方（`ChannelBaseUrl` 主机为 `api.deepseek.com`）的 Responses 模型级请求（不区分 OMP/Pi 版本），在最后一条用户消息之后的 `reasoning` 项保留可移植形式（仅非空 `reasoning_text` 与 `summary: []`，去掉 `id`/`encrypted_content`/`status`），无非空 `reasoning_text` 则丢弃。DeepSeek 官方只按自身 `call_id` 在服务端恢复思考，工具轮中途跨渠道切换缺明文会报 400；最后一条用户消息之前的旧轮次不要求回传且多算输入 token，沿用既有规则处理（OMP 丢弃；Pi 1.0 / 1.1 仍将 `summary_text` 转为助手文本）（2026-12-06 Twork 监控台账 #28）。
 - OMP Claude（`/v1/messages`）模型级请求的历史 `thinking` / `redacted_thinking` 整块丢弃，同样不得改写成 `text`；只剩思考的消息整条去掉，前后同角色消息由网关合并（2026-11-11 Twork 飞书 #76）。
 - 携带有效正式版 `X-Twork-Client-Version >= 4.0.0` 的请求按公开模型 ID 隔离：Claude 仅允许 Anthropic（14），其他模型（含 Auto、summarization-model）仅允许非 Anthropic；过滤必须先于优先级、权重、粘性、固定渠道和重试，缺失版本头保持旧版兼容，旧协议仍沿用原缓存、粘性与重试路径；不能因版本头把所有旧请求切到数据库选路。模型级选路得到独立渠道对象，多密钥轮询仍必须在渠道锁内推进共享游标。
 
