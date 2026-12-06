@@ -57,6 +57,18 @@ var requestSpecificFailureFragments = []string{
 	"safety_check_type",
 }
 
+// 上游只拦了这一条请求或这段对话（同一请求 7 天内被拒过、对话里有请求被拒后封 1 小时）：
+// 换个渠道可能就过，但渠道本身没坏。按 Key 或客户端整体拦截不在此列。
+var upstreamRequestRejectionFragments = []string{
+	"identical to one the upstream model refused",
+	"refused a request in this conversation",
+}
+
+// IsUpstreamRequestRejection 判断上游是否只拒绝了这一条请求或这段对话：照常换渠道重试，但不冷却、不禁用渠道。
+func IsUpstreamRequestRejection(err *types.NewAPIError) bool {
+	return err != nil && containsAnyModelHealthFragment(normalizeModelHealthText(err.Error()), upstreamRequestRejectionFragments)
+}
+
 // 本网关在调用上游前后产生、但归因于渠道的错误。
 var localChannelFailureCodes = map[types.ErrorCode]struct{}{
 	types.ErrorCodeDoRequestFailed:        {},
@@ -122,7 +134,7 @@ const ChannelCooldownStrikesBeforeDisable = 3
 
 // ShouldEscalateChannelFailure 可切换请求的渠道故障：明确坏掉，或连续冷却到次数，转系统禁用；一次 500 只冷却。
 func ShouldEscalateChannelFailure(err *types.NewAPIError, strikes int) bool {
-	if !common.AutomaticDisableChannelEnabled || !IsChannelSideFailure(err) {
+	if !common.AutomaticDisableChannelEnabled || !IsChannelSideFailure(err) || IsUpstreamRequestRejection(err) {
 		return false
 	}
 	return IsHardChannelFailure(err) || strikes >= ChannelCooldownStrikesBeforeDisable

@@ -52,7 +52,7 @@ func ShouldDisableChannel(err *types.NewAPIError) bool {
 	if types.IsChannelError(err) {
 		return true
 	}
-	if types.IsSkipRetryError(err) {
+	if types.IsSkipRetryError(err) || IsUpstreamRequestRejection(err) {
 		return false
 	}
 	// 上游账号欠费/额度耗尽时该渠道持续不可用，不依赖状态码或关键词配置。

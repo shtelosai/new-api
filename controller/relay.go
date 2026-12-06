@@ -159,11 +159,15 @@ func recordChannelSoftCooldownForRelay(c *gin.Context, relayFormat types.RelayFo
 		return 0
 	}
 
-	errorClass := strings.TrimSpace(newAPIError.ToOpenAIError().Type)
-	if errorClass == "" {
-		errorClass = string(newAPIError.GetErrorType())
+	strikes := 0
+	// 上游只拦这一条请求或这段对话时，会话照样换渠道，但不让其他用户绕开这个渠道。
+	if !service.IsUpstreamRequestRejection(newAPIError) {
+		errorClass := strings.TrimSpace(newAPIError.ToOpenAIError().Type)
+		if errorClass == "" {
+			errorClass = string(newAPIError.GetErrorType())
+		}
+		strikes = service.RecordChannelFailureCooldown(c, channelID, modelName, newAPIError.StatusCode, errorClass)
 	}
-	strikes := service.RecordChannelFailureCooldown(c, channelID, modelName, newAPIError.StatusCode, errorClass)
 	// 会话改粘到这次成功的渠道；原渠道恢复后由新会话重新用上。
 	if service.DeleteCurrentChannelAffinityBinding(c) {
 		service.RecordAffinityClearedForLog(c)
