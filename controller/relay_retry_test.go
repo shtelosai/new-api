@@ -488,6 +488,10 @@ func TestRecordChannelSoftCooldownForRelayHonorsRoutingBoundaries(t *testing.T) 
 			cancel()
 		}},
 		{name: "hard error", relayFormat: types.RelayFormatClaude, info: &relaycommon.RelayInfo{}, err: hardErr, enabled: true, wantCooling: true, wantClass: "unknown"},
+		// 上游只拦这一条请求：换渠道重试，但不让其他用户绕开这个渠道。
+		{name: "upstream rejected only this request", relayFormat: types.RelayFormatClaude, info: &relaycommon.RelayInfo{}, err: types.WithOpenAIError(types.OpenAIError{
+			Message: "Blocked (your API key is valid; no need to log in again): This request is identical to one the upstream model refused within the last 7 days.",
+			Type:    "permission_error"}, http.StatusForbidden), enabled: true},
 	}
 
 	for i, tt := range tests {
