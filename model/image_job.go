@@ -182,6 +182,7 @@ type ImageJob struct {
 	ChargedQuota      int
 	ChannelID         int
 	AttemptedChannels string `gorm:"type:text"`
+	ChannelRejects    string `gorm:"type:text"`
 	ImageProvider     string `gorm:"size:16"`
 	AdapterBaseURL    string `gorm:"size:1024"`
 	ProviderTaskID    string `gorm:"size:160"`
@@ -199,6 +200,15 @@ type ImageJob struct {
 	LeaseOwner        string `gorm:"size:64"`
 	LeaseUntil        int64  `gorm:"index"`
 	UsageMetadata     string `gorm:"type:varchar(256);not null;default:''"`
+}
+
+// ImageJobChannelReject 记录某渠道明确未受理并打回排队时的上游拒单信息。
+type ImageJobChannelReject struct {
+	ChannelID       int    `json:"channel_id"`
+	ErrorCode       string `json:"error_code"`
+	UpstreamStatus  int    `json:"upstream_status,omitempty"`
+	UpstreamMessage string `json:"upstream_message,omitempty"`
+	At              int64  `json:"at"`
 }
 
 type ImageJobView struct {

@@ -16,15 +16,17 @@ import (
 )
 
 type imageAdapterStatus struct {
-	ID             string `json:"id"`
-	Status         string `json:"status"`
-	ErrorCode      string `json:"error_code"`
-	Retryable      bool   `json:"retryable"`
-	ActualSize     string `json:"actual_size"`
-	OutputFormat   string `json:"output_format"`
-	ImageCount     int    `json:"image_count"`
-	ProviderTaskID string `json:"provider_task_id"`
-	ResultExpired  bool   `json:"result_expired"`
+	ID              string `json:"id"`
+	Status          string `json:"status"`
+	ErrorCode       string `json:"error_code"`
+	Retryable       bool   `json:"retryable"`
+	UpstreamStatus  int    `json:"upstream_status"`
+	UpstreamMessage string `json:"upstream_message"`
+	ActualSize      string `json:"actual_size"`
+	OutputFormat    string `json:"output_format"`
+	ImageCount      int    `json:"image_count"`
+	ProviderTaskID  string `json:"provider_task_id"`
+	ResultExpired   bool   `json:"result_expired"`
 }
 
 const (
@@ -277,12 +279,14 @@ func (s *ImageJobService) submit(ctx context.Context, job *model.ImageJob, r mod
 	}
 	var problem struct {
 		Error struct {
-			Code      string `json:"code"`
-			Retryable bool   `json:"retryable"`
+			Code            string `json:"code"`
+			Retryable       bool   `json:"retryable"`
+			UpstreamStatus  int    `json:"upstream_status"`
+			UpstreamMessage string `json:"upstream_message"`
 		} `json:"error"`
 	}
 	if common.Unmarshal(response, &problem) == nil && problem.Error.Retryable && imageJobDefinitelyNotAccepted(problem.Error.Code) {
-		return model.UpdateImageJobLease(ctx, job, map[string]any{"status": "queued", "error_code": "", "provider_task_id": ""})
+		return requeueRejectedImageJob(ctx, job, problem.Error.Code, problem.Error.UpstreamStatus, problem.Error.UpstreamMessage)
 	}
 	// 非 2xx 不等价于未受理。只将明确的校验/认证拒绝结为失败，模糊响应保持 unknown。
 	if status == 400 || status == 401 || status == 403 || status == 422 {
@@ -299,6 +303,39 @@ func imageJobDefinitelyNotAccepted(code string) bool {
 	return false
 }
 
+// requeueRejectedImageJob 记录本渠道拒单原话并将任务打回排队，供下次换渠道重试。
+func requeueRejectedImageJob(ctx context.Context, job *model.ImageJob, errorCode string, upstreamStatus int, upstreamMessage string) error {
+	var rejects []model.ImageJobChannelReject
+	if job.ChannelRejects != "" && common.UnmarshalJsonStr(job.ChannelRejects, &rejects) != nil {
+		rejects = nil
+	}
+	if runes := []rune(upstreamMessage); len(runes) > 300 {
+		upstreamMessage = string(runes[:299]) + "…"
+	}
+	rejects = append(rejects, model.ImageJobChannelReject{
+		ChannelID:       job.ChannelID,
+		ErrorCode:       errorCode,
+		UpstreamStatus:  upstreamStatus,
+		UpstreamMessage: upstreamMessage,
+		At:              time.Now().Unix(),
+	})
+	encoded, err := common.Marshal(rejects)
+	if err != nil {
+		return err
+	}
+	fields := map[string]any{
+		"status":           "queued",
+		"error_code":       "",
+		"provider_task_id": "",
+		"channel_rejects":  string(encoded),
+	}
+	if err := model.UpdateImageJobLease(ctx, job, fields); err != nil {
+		return err
+	}
+	job.ChannelRejects = string(encoded)
+	return nil
+}
+
 func (s *ImageJobService) applyStatus(ctx context.Context, job *model.ImageJob, r model.ImageJobRequest, ch *model.Channel, result imageAdapterStatus) error {
 	if result.ResultExpired {
 		// 过期不是上游失败证明；旧适配器也可能对受理未知任务返回过期标记。
@@ -310,7 +347,7 @@ func (s *ImageJobService) applyStatus(ctx context.Context, job *model.ImageJob, 
 	switch result.Status {
 	case "failed", "canceled":
 		if result.Retryable && result.ProviderTaskID == "" && job.ProviderTaskID == "" && imageJobDefinitelyNotAccepted(result.ErrorCode) {
-			return model.UpdateImageJobLease(ctx, job, map[string]any{"status": "queued", "error_code": "", "provider_task_id": ""})
+			return requeueRejectedImageJob(ctx, job, result.ErrorCode, result.UpstreamStatus, result.UpstreamMessage)
 		}
 		return model.SettleImageJob(ctx, job.ID, false, imageJobSafeError(result.ErrorCode), job.LeaseOwner)
 	case "queued", "submitting", "running", "unknown", "downloading":

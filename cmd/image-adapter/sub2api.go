@@ -52,10 +52,10 @@ func (p *Sub2API) SubmitTask(ctx context.Context, r *AsyncRequest) (string, *Asy
 	}
 	switch status {
 	case 401, 402, 403, 429:
-		return "", asyncError(status, "sub2api_submit_rejected", "上游明确拒绝任务", true)
+		return "", asyncUpstreamError(status, "sub2api_submit_rejected", "上游明确拒绝任务", true, status, extractUpstreamMessage(body, p.Key))
 	}
 	if status != http.StatusOK {
-		return "", asyncError(502, "sub2api_submit_rejected", "订阅生成失败，可使用备用渠道", true)
+		return "", asyncUpstreamError(502, "sub2api_submit_rejected", "订阅生成失败，可使用备用渠道", true, status, extractUpstreamMessage(body, p.Key))
 	}
 	var response struct {
 		Data []struct {

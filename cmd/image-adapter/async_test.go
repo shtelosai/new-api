@@ -1023,3 +1023,162 @@ func TestHealthzWithoutAsyncTasksDoesNotReportTaskStore(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.False(t, gjson.Get(w.Body.String(), "task_store").Exists())
 }
+
+func TestAsyncUpstreamRejectPreservesSanitizedStatusAndMessage(t *testing.T) {
+	cases := []struct {
+		name           string
+		httpStatus     int
+		body           string
+		wantStatus     int
+		wantRetryable  bool
+		wantContains   string
+		wantNotContain []string
+		wantTruncated  bool
+	}{
+		{
+			name:           "APIMart HTTP 402 脱敏 sk 密钥",
+			httpStatus:     402,
+			body:           `{"error":{"message":"余额不足，请充值 sk-abcdefgh12345678","code":402}}`,
+			wantStatus:     402,
+			wantRetryable:  true,
+			wantContains:   "余额不足",
+			wantNotContain: []string{"sk-abcdefgh12345678"},
+		},
+		{
+			name:           "APIMart HTTP 200 带 body error.code 429",
+			httpStatus:     200,
+			body:           `{"error":{"code":429,"msg":"请求过多  Bearer top-secret-token  api_key=raw123"}}`,
+			wantStatus:     429,
+			wantRetryable:  true,
+			wantContains:   "请求过多",
+			wantNotContain: []string{"top-secret-token", "raw123"},
+		},
+		{
+			name:           "超长响应体截断并去除渠道 Key",
+			httpStatus:     403,
+			body:           "upstream-secret-key " + strings.Repeat("限流提示", 80),
+			wantStatus:     403,
+			wantRetryable:  true,
+			wantContains:   "*** 限流提示",
+			wantNotContain: []string{"upstream-secret-key"},
+			wantTruncated:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.httpStatus)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer upstream.Close()
+			provider := &APIMart{BaseURL: upstream.URL + "/v1", Key: "upstream-secret-key", Client: upstream.Client()}
+			routes := map[string]Route{"apimart": {AsyncProvider: provider, Token: "route-key", Models: map[string]bool{"gpt-image-2.5-sunburst": true}}}
+			config := AsyncConfig{Enabled: true, DataDir: filepath.Join(t.TempDir(), "tasks"), Workers: 1, MaxPending: 5, TaskTimeoutSeconds: 3600, RetentionHours: 24}
+			manager, err := openAsyncManager(config, routes, upstream.Client(), time.Millisecond)
+			require.NoError(t, err)
+			defer manager.Close()
+			server := &Server{Routes: routes, Slots: make(chan struct{}, 1), Async: manager}
+
+			createReq := httptest.NewRequest(http.MethodPost, "/apimart/v1/image-tasks", strings.NewReader(`{"job_id":"job-reject","model":"gpt-image-2.5-sunburst","prompt":"杯子","size":"1:1","resolution":"1k"}`))
+			createReq.Header.Set("Authorization", "Bearer route-key")
+			cw := httptest.NewRecorder()
+			server.ServeHTTP(cw, createReq)
+			require.Equal(t, http.StatusAccepted, cw.Code, cw.Body.String())
+
+			require.NoError(t, manager.runOnce(context.Background()))
+
+			getReq := httptest.NewRequest(http.MethodGet, "/apimart/v1/image-tasks/job-reject", nil)
+			getReq.Header.Set("Authorization", "Bearer route-key")
+			gw := httptest.NewRecorder()
+			server.ServeHTTP(gw, getReq)
+			require.Equal(t, http.StatusOK, gw.Code, gw.Body.String())
+
+			res := gw.Body.Bytes()
+			assert.Equal(t, "failed", gjson.GetBytes(res, "status").String())
+			assert.Equal(t, "apimart_submit_rejected", gjson.GetBytes(res, "error_code").String())
+			assert.Equal(t, tc.wantRetryable, gjson.GetBytes(res, "retryable").Bool())
+			assert.Equal(t, int64(tc.wantStatus), gjson.GetBytes(res, "upstream_status").Int())
+			msg := gjson.GetBytes(res, "upstream_message").String()
+			assert.Contains(t, msg, tc.wantContains)
+			for _, forbidden := range tc.wantNotContain {
+				assert.NotContains(t, msg, forbidden)
+			}
+			if tc.wantTruncated {
+				assert.LessOrEqual(t, len([]rune(msg)), 200)
+				assert.True(t, strings.HasSuffix(msg, "…"), msg)
+			}
+		})
+	}
+}
+
+func TestExtractUpstreamMessagePathsAndRedaction(t *testing.T) {
+	cases := []struct {
+		name   string
+		body   string
+		apiKey string
+		want   string
+	}{
+		{name: "error.message 优先", body: `{"error":{"message":"主错","msg":"次错"},"message":"顶层"}`, want: "主错"},
+		{name: "error.msg 次之", body: `{"error":{"msg":"内层消息"},"message":"顶层"}`, want: "内层消息"},
+		{name: "message 字段", body: `{"message":"顶层消息","msg":"短消息"}`, want: "顶层消息"},
+		{name: "msg 字段", body: `{"msg":"渠道余额不足","detail":"详情"}`, want: "渠道余额不足"},
+		{name: "detail 字段", body: `{"detail":"服务不可用","error":"字符串错"}`, want: "服务不可用"},
+		{name: "error 字符串", body: `{"error":"invalid quota"}`, want: "invalid quota"},
+		{name: "error 为对象时回退原始响应体", body: `{"error":{"code":429}}`, want: `{"error":{"code":429}}`},
+		{name: "压缩空白与密钥脱敏", body: "  bad\n\tBearer abc.123  secret: mysec  token=\"tok99\"  k-plain  ", apiKey: "k-plain", want: "bad *** *** *** ***"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, extractUpstreamMessage([]byte(tc.body), tc.apiKey))
+		})
+	}
+}
+
+func TestKieSub2APIAndUploadRejectPreserveUpstreamDetails(t *testing.T) {
+	picture := asyncPicture(t, 64, 64)
+	t.Run("Kie HTTP 200 业务码 402", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"code":402,"msg":"credits insufficient"}`)
+		}))
+		defer upstream.Close()
+		p := &Kie{BaseURL: upstream.URL, Key: "kie-key", Client: upstream.Client()}
+		_, e := p.SubmitTask(context.Background(), &AsyncRequest{JobID: "j1", Model: "gpt-image-2.5-flare", Prompt: "猫", Size: "1:1", Resolution: "1k"})
+		require.NotNil(t, e)
+		assert.Equal(t, "kie_submit_rejected", e.Code)
+		assert.True(t, e.Retryable)
+		assert.Equal(t, 402, e.UpstreamStatus)
+		assert.Equal(t, "credits insufficient", e.UpstreamMessage)
+	})
+
+	t.Run("参考图上传被上游拒绝", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(403)
+			_, _ = io.WriteString(w, `{"error":{"message":"upload forbidden"}}`)
+		}))
+		defer upstream.Close()
+		input := "data:image/png;base64," + base64.StdEncoding.EncodeToString(picture)
+		_, e := uploadAsyncInput(context.Background(), upstream.Client(), upstream.URL+"/uploads/images", "k", input, false)
+		require.NotNil(t, e)
+		assert.Equal(t, "image_upload_failed", e.Code)
+		assert.True(t, e.Retryable)
+		assert.Equal(t, 403, e.UpstreamStatus)
+		assert.Equal(t, "upload forbidden", e.UpstreamMessage)
+	})
+
+	t.Run("Sub2API 429 拒单保留上游原话", func(t *testing.T) {
+		m, _, r := sub2apiFixture(t, testTransport(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 429, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"rate limit exceeded"}}`))}, nil
+		}))
+		_, e := m.create("sub", r)
+		require.Nil(t, e)
+		require.NoError(t, m.runOnce(context.Background()))
+		m.subCalls.Wait()
+		task, err := m.get("sub", r.JobID)
+		require.NoError(t, err)
+		assert.Equal(t, "failed", task.Status)
+		assert.True(t, task.Retryable)
+		assert.Equal(t, 429, task.UpstreamStatus)
+		assert.Equal(t, "rate limit exceeded", task.UpstreamMessage)
+	})
+}

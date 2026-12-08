@@ -124,7 +124,7 @@ func (p *OpenAIImages) generate(ctx context.Context, r *AsyncRequest) ([]byte, *
 		return nil, &AsyncError{Code: "openai_images_failed", Message: "上游请求失败"}
 	}
 	if status != 200 {
-		return nil, &AsyncError{Code: "openai_images_rejected", Message: "上游拒绝任务"}
+		return nil, &AsyncError{Code: "openai_images_rejected", Message: "上游拒绝任务", UpstreamStatus: status, UpstreamMessage: extractUpstreamMessage(response, p.Key)}
 	}
 	encoded := gjson.GetBytes(response, "data.0.b64_json").String()
 	picture, err := base64.StdEncoding.DecodeString(encoded)

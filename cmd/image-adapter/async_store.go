@@ -32,40 +32,56 @@ type AsyncConfig struct {
 }
 
 type asyncTask struct {
-	Key            string `gorm:"primaryKey;size:64"`
-	JobID          string `gorm:"size:128"`
-	Route          string `gorm:"size:41;index"`
-	RequestHash    string `gorm:"size:64"`
-	Payload        []byte
-	Status         string `gorm:"size:20;index"`
-	ProviderTaskID string `gorm:"size:160;index"`
-	ErrorCode      string `gorm:"size:64"`
-	Retryable      bool
-	ActualSize     string `gorm:"size:32"`
-	OutputFormat   string `gorm:"size:8"`
-	ImageCount     int
-	ResultURLs     []byte
-	ResultHash     string `gorm:"size:64"`
-	CreatedAt      int64
-	UpdatedAt      int64
-	DeadlineAt     int64
-	Expired        bool
+	Key             string `gorm:"primaryKey;size:64"`
+	JobID           string `gorm:"size:128"`
+	Route           string `gorm:"size:41;index"`
+	RequestHash     string `gorm:"size:64"`
+	Payload         []byte
+	Status          string `gorm:"size:20;index"`
+	ProviderTaskID  string `gorm:"size:160;index"`
+	ErrorCode       string `gorm:"size:64"`
+	Retryable       bool
+	UpstreamStatus  int
+	UpstreamMessage string `gorm:"size:512"`
+	ActualSize      string `gorm:"size:32"`
+	OutputFormat    string `gorm:"size:8"`
+	ImageCount      int
+	ResultURLs      []byte
+	ResultHash      string `gorm:"size:64"`
+	CreatedAt       int64
+	UpdatedAt       int64
+	DeadlineAt      int64
+	Expired         bool
 }
 
 type asyncStatus struct {
-	ID             string `json:"id"`
-	Status         string `json:"status"`
-	ErrorCode      string `json:"error_code,omitempty"`
-	Retryable      bool   `json:"retryable"`
-	ActualSize     string `json:"actual_size,omitempty"`
-	OutputFormat   string `json:"output_format,omitempty"`
-	ImageCount     int    `json:"image_count,omitempty"`
-	ProviderTaskID string `json:"provider_task_id,omitempty"`
-	ResultExpired  bool   `json:"result_expired,omitempty"`
+	ID              string `json:"id"`
+	Status          string `json:"status"`
+	ErrorCode       string `json:"error_code,omitempty"`
+	Retryable       bool   `json:"retryable"`
+	UpstreamStatus  int    `json:"upstream_status,omitempty"`
+	UpstreamMessage string `json:"upstream_message,omitempty"`
+	ActualSize      string `json:"actual_size,omitempty"`
+	OutputFormat    string `json:"output_format,omitempty"`
+	ImageCount      int    `json:"image_count,omitempty"`
+	ProviderTaskID  string `json:"provider_task_id,omitempty"`
+	ResultExpired   bool   `json:"result_expired,omitempty"`
 }
 
 func (t *asyncTask) view() asyncStatus {
-	return asyncStatus{ID: t.JobID, Status: t.Status, ErrorCode: t.ErrorCode, Retryable: t.Retryable, ActualSize: t.ActualSize, OutputFormat: t.OutputFormat, ImageCount: t.ImageCount, ProviderTaskID: t.ProviderTaskID, ResultExpired: t.Expired}
+	return asyncStatus{
+		ID:              t.JobID,
+		Status:          t.Status,
+		ErrorCode:       t.ErrorCode,
+		Retryable:       t.Retryable,
+		UpstreamStatus:  t.UpstreamStatus,
+		UpstreamMessage: t.UpstreamMessage,
+		ActualSize:      t.ActualSize,
+		OutputFormat:    t.OutputFormat,
+		ImageCount:      t.ImageCount,
+		ProviderTaskID:  t.ProviderTaskID,
+		ResultExpired:   t.Expired,
+	}
 }
 
 // AsyncManager 使用独立 SQLite 与进程文件锁，不占用旧同步请求的并发配额。
@@ -354,6 +370,12 @@ func (m *AsyncManager) fail(task *asyncTask, code string, unknown, retryable boo
 	return m.save(task)
 }
 
+func (m *AsyncManager) failError(task *asyncTask, e *AsyncError, unknown, retryable bool) error {
+	task.UpstreamStatus = e.UpstreamStatus
+	task.UpstreamMessage = e.UpstreamMessage
+	return m.fail(task, e.Code, unknown, retryable)
+}
+
 func (m *AsyncManager) advance(ctx context.Context, task *asyncTask) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -392,7 +414,7 @@ func (m *AsyncManager) advance(ctx context.Context, task *asyncTask) error {
 		opCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 		defer cancel()
 		if e := prepareAsyncInputs(opCtx, m.client, &request); e != nil {
-			return m.fail(task, e.Code, false, e.Retryable)
+			return m.failError(task, e, false, e.Retryable)
 		}
 		// 先持久记录提交意图。这里到保存上游 ID 之间崩溃，重启后只能标记 unknown。
 		task.Status = "submitting"
@@ -401,7 +423,7 @@ func (m *AsyncManager) advance(ctx context.Context, task *asyncTask) error {
 		}
 		id, e := route.AsyncProvider.SubmitTask(opCtx, &request)
 		if e != nil {
-			return m.fail(task, e.Code, e.Unknown, e.Retryable)
+			return m.failError(task, e, e.Unknown, e.Retryable)
 		}
 		if !providerIDPattern.MatchString(id) {
 			return m.fail(task, "image_submission_unknown", true, false)
@@ -428,7 +450,7 @@ func (m *AsyncManager) advance(ctx context.Context, task *asyncTask) error {
 			if e.Transient {
 				return m.save(task)
 			}
-			return m.fail(task, e.Code, e.Unknown, false)
+			return m.failError(task, e, e.Unknown, false)
 		}
 		if result == nil {
 			return m.fail(task, "image_status_unknown", true, false)
@@ -650,7 +672,7 @@ func (m *AsyncManager) submitSub2API(p *Sub2API, task asyncTask, request AsyncRe
 	defer delete(m.subActive, task.Key)
 	var err error
 	if problem != nil {
-		err = m.fail(&task, problem.Code, problem.Unknown, problem.Retryable)
+		err = m.failError(&task, problem, problem.Unknown, problem.Retryable)
 	} else {
 		task.ProviderTaskID = id
 		task.Status = "running"

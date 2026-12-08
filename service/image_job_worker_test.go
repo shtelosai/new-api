@@ -294,3 +294,112 @@ func TestImageJobAutoRefundsOnlyOldUnknownTasksTheAdapterConfirms(t *testing.T) 
 		})
 	}
 }
+
+func TestImageJobRecordsChannelRejectsAcrossRetryableRejections(t *testing.T) {
+	longMsg := strings.Repeat("超长错误", 90)
+	s, token, _ := imageJobServiceFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		require.NoError(t, common.DecodeJson(r.Body, &body))
+		id := body["job_id"].(string)
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/kie/"):
+			// 渠道 3（主渠道）：返回异步状态 failed + retryable + 402 原话。
+			imageJobJSON(w, http.StatusAccepted, map[string]any{
+				"id":               id,
+				"status":           "failed",
+				"error_code":       "kie_submit_rejected",
+				"retryable":        true,
+				"upstream_status":  402,
+				"upstream_message": "余额不足",
+			})
+		case strings.HasPrefix(r.URL.Path, "/apimart/"):
+			// 渠道 4（备用渠道）：同步 429 拒单并带超长原话，验证 submit 分支及 300 rune 截断兜底。
+			imageJobJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error": map[string]any{
+					"code":             "apimart_submit_rejected",
+					"retryable":        true,
+					"upstream_status":  429,
+					"upstream_message": longMsg,
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	jobID := createImageJobs(t, s, token.Id, "reject-record", 1)[0]
+	before := time.Now().Unix()
+
+	// 第一步：渠道 3 拒单，任务打回 queued，记录第一条拒单原话。
+	require.NoError(t, s.RunOnce(context.Background()))
+	current, err := model.GetImageJob(context.Background(), token.Id, jobID)
+	require.NoError(t, err)
+	assert.Equal(t, "queued", current.Status)
+	assert.Empty(t, current.ErrorCode)
+	var rejects []model.ImageJobChannelReject
+	require.NoError(t, common.UnmarshalJsonStr(current.ChannelRejects, &rejects))
+	require.Len(t, rejects, 1)
+	assert.Equal(t, 3, rejects[0].ChannelID)
+	assert.Equal(t, "kie_submit_rejected", rejects[0].ErrorCode)
+	assert.Equal(t, 402, rejects[0].UpstreamStatus)
+	assert.Equal(t, "余额不足", rejects[0].UpstreamMessage)
+	assert.GreaterOrEqual(t, rejects[0].At, before)
+
+	// 第二步：渠道 4 拒单，任务打回 queued，追加第二条且截断超长 upstream_message。
+	require.NoError(t, model.DB.Model(&model.ImageJob{}).Where("id = ?", jobID).Update("next_poll_at", 0).Error)
+	require.NoError(t, s.RunOnce(context.Background()))
+	current, err = model.GetImageJob(context.Background(), token.Id, jobID)
+	require.NoError(t, err)
+	assert.Equal(t, "queued", current.Status)
+	assert.Empty(t, current.ErrorCode)
+	rejects = nil
+	require.NoError(t, common.UnmarshalJsonStr(current.ChannelRejects, &rejects))
+	require.Len(t, rejects, 2)
+	assert.Equal(t, 3, rejects[0].ChannelID)
+	assert.Equal(t, 4, rejects[1].ChannelID)
+	assert.Equal(t, "apimart_submit_rejected", rejects[1].ErrorCode)
+	assert.Equal(t, 429, rejects[1].UpstreamStatus)
+	assert.LessOrEqual(t, len([]rune(rejects[1].UpstreamMessage)), 300)
+	assert.True(t, strings.HasSuffix(rejects[1].UpstreamMessage, "…"))
+
+	// 第三步：所有渠道耗尽后按原逻辑结算失败，channel_rejects 保留两条记录供哨兵读取。
+	require.NoError(t, model.DB.Model(&model.ImageJob{}).Where("id = ?", jobID).Update("next_poll_at", 0).Error)
+	require.NoError(t, s.RunOnce(context.Background()))
+	current, err = model.GetImageJob(context.Background(), token.Id, jobID)
+	require.NoError(t, err)
+	assert.Equal(t, "failed", current.Status)
+	assert.Equal(t, "image_no_channel", current.ErrorCode)
+	rejects = nil
+	require.NoError(t, common.UnmarshalJsonStr(current.ChannelRejects, &rejects))
+	require.Len(t, rejects, 2)
+}
+
+func TestImageJobChannelRejectsToleratesCorruptColumnAndOmitsEmptyUpstreamFields(t *testing.T) {
+	s, token, _ := imageJobServiceFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		require.NoError(t, common.DecodeJson(r.Body, &body))
+		imageJobJSON(w, http.StatusAccepted, map[string]any{
+			"id":         body["job_id"],
+			"status":     "failed",
+			"error_code": "sub2api_hourly_limit",
+			"retryable":  true,
+		})
+	})
+
+	jobID := createImageJobs(t, s, token.Id, "corrupt-rejects", 1)[0]
+	require.NoError(t, model.DB.Model(&model.ImageJob{}).Where("id = ?", jobID).Update("channel_rejects", "{bad-json").Error)
+
+	require.NoError(t, s.RunOnce(context.Background()))
+	current, err := model.GetImageJob(context.Background(), token.Id, jobID)
+	require.NoError(t, err)
+	assert.Equal(t, "queued", current.Status)
+	assert.NotContains(t, current.ChannelRejects, "upstream_status")
+	assert.NotContains(t, current.ChannelRejects, "upstream_message")
+	var rejects []model.ImageJobChannelReject
+	require.NoError(t, common.UnmarshalJsonStr(current.ChannelRejects, &rejects))
+	require.Len(t, rejects, 1)
+	assert.Equal(t, 3, rejects[0].ChannelID)
+	assert.Equal(t, "sub2api_hourly_limit", rejects[0].ErrorCode)
+	assert.Zero(t, rejects[0].UpstreamStatus)
+	assert.Empty(t, rejects[0].UpstreamMessage)
+}

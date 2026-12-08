@@ -15,6 +15,7 @@ CREATE TABLE image_jobs (
   charged_quota INTEGER NOT NULL DEFAULT 0,
   channel_id INTEGER NOT NULL DEFAULT 0,
   attempted_channels TEXT NOT NULL,
+  channel_rejects TEXT NULL,
   image_provider VARCHAR(16) NOT NULL DEFAULT '',
   adapter_base_url VARCHAR(1024) NOT NULL DEFAULT '',
   provider_task_id VARCHAR(160) NOT NULL DEFAULT '',

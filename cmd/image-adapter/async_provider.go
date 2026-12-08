@@ -40,16 +40,67 @@ type AsyncRequest struct {
 }
 
 type AsyncError struct {
-	Code      string `json:"code"`
-	Message   string `json:"message"`
-	Retryable bool   `json:"retryable"`
-	Status    int    `json:"-"`
-	Unknown   bool   `json:"-"`
-	Transient bool   `json:"-"`
+	Code            string `json:"code"`
+	Message         string `json:"message"`
+	Retryable       bool   `json:"retryable"`
+	UpstreamStatus  int    `json:"upstream_status,omitempty"`
+	UpstreamMessage string `json:"upstream_message,omitempty"`
+	Status          int    `json:"-"`
+	Unknown         bool   `json:"-"`
+	Transient       bool   `json:"-"`
 }
 
 func asyncError(status int, code, message string, retryable bool) *AsyncError {
 	return &AsyncError{Status: status, Code: code, Message: message, Retryable: retryable}
+}
+
+func asyncUpstreamError(status int, code, message string, retryable bool, upstreamStatus int, upstreamMessage string) *AsyncError {
+	return &AsyncError{
+		Status:          status,
+		Code:            code,
+		Message:         message,
+		Retryable:       retryable,
+		UpstreamStatus:  upstreamStatus,
+		UpstreamMessage: upstreamMessage,
+	}
+}
+
+var (
+	upstreamBearerPattern = regexp.MustCompile(`(?i)bearer\s+\S+`)
+	upstreamSKPattern     = regexp.MustCompile(`sk-[A-Za-z0-9_\-]{8,}`)
+	upstreamSecretPattern = regexp.MustCompile(`(?i)(api[_-]?key|token|secret)["'=:\s]+\S+`)
+)
+
+// extractUpstreamMessage 从上游响应体提取错误原话，脱敏密钥并截断到 200 字符。
+func extractUpstreamMessage(body []byte, apiKey string) string {
+	var text string
+	if gjson.ValidBytes(body) {
+		for _, path := range []string{"error.message", "error.msg", "message", "msg", "detail", "error"} {
+			if value := gjson.GetBytes(body, path); value.Type == gjson.String {
+				if trimmed := strings.TrimSpace(value.String()); trimmed != "" {
+					text = trimmed
+					break
+				}
+			}
+		}
+	}
+	if text == "" {
+		text = string(body)
+	}
+	if apiKey != "" {
+		text = strings.ReplaceAll(text, apiKey, "***")
+	}
+	text = strings.Join(strings.Fields(text), " ")
+	if text == "" {
+		return ""
+	}
+	text = upstreamBearerPattern.ReplaceAllString(text, "***")
+	text = upstreamSKPattern.ReplaceAllString(text, "***")
+	text = upstreamSecretPattern.ReplaceAllString(text, "***")
+	if runes := []rune(text); len(runes) > 200 {
+		return string(runes[:199]) + "…"
+	}
+	return text
 }
 func submitUnknown() *AsyncError {
 	return &AsyncError{Status: 502, Code: "image_submission_unknown", Message: "提交结果未知，禁止重复生成", Unknown: true}
@@ -290,11 +341,11 @@ func (p *APIMart) SubmitTask(ctx context.Context, r *AsyncRequest) (string, *Asy
 		return "", submitUnknown()
 	}
 	if status != 200 {
-		return "", asyncError(status, "apimart_submit_rejected", "上游明确拒绝任务", unacceptedChannelUnavailable(status))
+		return "", asyncUpstreamError(status, "apimart_submit_rejected", "上游明确拒绝任务", unacceptedChannelUnavailable(status), status, extractUpstreamMessage(body, p.Key))
 	}
 	code := int(gjson.GetBytes(body, "error.code").Int())
 	if code == 400 || code == 422 || unacceptedChannelUnavailable(code) {
-		return "", asyncError(400, "apimart_submit_rejected", "上游明确拒绝任务", unacceptedChannelUnavailable(code))
+		return "", asyncUpstreamError(400, "apimart_submit_rejected", "上游明确拒绝任务", unacceptedChannelUnavailable(code), code, extractUpstreamMessage(body, p.Key))
 	}
 	return "", submitUnknown()
 
@@ -369,11 +420,11 @@ func (p *Kie) SubmitTask(ctx context.Context, r *AsyncRequest) (string, *AsyncEr
 		return "", submitUnknown()
 	}
 	if status != 200 {
-		return "", asyncError(status, "kie_submit_rejected", "上游明确拒绝任务", unacceptedChannelUnavailable(status))
+		return "", asyncUpstreamError(status, "kie_submit_rejected", "上游明确拒绝任务", unacceptedChannelUnavailable(status), status, extractUpstreamMessage(body, p.Key))
 	}
 	code := int(gjson.GetBytes(body, "code").Int())
 	if code == 400 || code == 422 || unacceptedChannelUnavailable(code) {
-		return "", asyncError(400, "kie_submit_rejected", "上游明确拒绝任务", unacceptedChannelUnavailable(code))
+		return "", asyncUpstreamError(400, "kie_submit_rejected", "上游明确拒绝任务", unacceptedChannelUnavailable(code), code, extractUpstreamMessage(body, p.Key))
 	}
 	return "", submitUnknown()
 
@@ -446,13 +497,21 @@ func uploadAsyncInput(ctx context.Context, client *http.Client, target, key, inp
 		return "", asyncError(500, "image_upload_failed", "上传准备失败，尚未提交生成", true)
 	}
 	status, response, err := boundedRequest(ctx, client, "POST", target, key, form.FormDataContentType(), body.Bytes(), 1<<20)
-	if err != nil || status != 200 {
+	if err != nil {
 		return "", asyncError(502, "image_upload_failed", "参考图上传失败，尚未提交生成", true)
+	}
+	if status != 200 {
+		return "", asyncUpstreamError(502, "image_upload_failed", "参考图上传失败，尚未提交生成", true, status, extractUpstreamMessage(response, key))
 	}
 	value := gjson.GetBytes(response, "url").String()
 	if kie {
-		if !gjson.GetBytes(response, "success").Bool() || gjson.GetBytes(response, "code").Int() != 200 {
-			return "", asyncError(502, "image_upload_failed", "参考图上传失败，尚未提交生成", true)
+		code := int(gjson.GetBytes(response, "code").Int())
+		if !gjson.GetBytes(response, "success").Bool() || code != 200 {
+			upstreamStatus := code
+			if upstreamStatus == 0 {
+				upstreamStatus = status
+			}
+			return "", asyncUpstreamError(502, "image_upload_failed", "参考图上传失败，尚未提交生成", true, upstreamStatus, extractUpstreamMessage(response, key))
 		}
 		value = gjson.GetBytes(response, "data.downloadUrl").String()
 	}
