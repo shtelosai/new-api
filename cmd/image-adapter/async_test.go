@@ -1126,13 +1126,28 @@ func TestExtractUpstreamMessagePathsAndRedaction(t *testing.T) {
 		{name: "detail 字段", body: `{"detail":"服务不可用","error":"字符串错"}`, want: "服务不可用"},
 		{name: "error 字符串", body: `{"error":"invalid quota"}`, want: "invalid quota"},
 		{name: "error 为对象时回退原始响应体", body: `{"error":{"code":429}}`, want: `{"error":{"code":429}}`},
-		{name: "压缩空白与密钥脱敏", body: "  bad\n\tBearer abc.123  secret: mysec  token=\"tok99\"  k-plain  ", apiKey: "k-plain", want: "bad *** *** *** ***"},
+		{name: "自然语言 Token quota exceeded 不误伤", body: `{"error":{"message":"Token quota exceeded"}}`, want: "Token quota exceeded"},
+		{name: "自然语言 Insufficient token balance 不误伤", body: `{"error":{"message":"Insufficient token balance"}}`, want: "Insufficient token balance"},
+		{name: "自然语言 Invalid api_key provided 不误伤", body: `{"error":{"message":"Invalid api_key provided"}}`, want: "Invalid api_key provided"},
+		{name: "JSON 原文回退抹除 api_key 且保留后续字段", body: `{"api_key":"abc123xyz","error":{"message":"bad"}`, want: `{"api_key":"***","error":{"message":"bad"}`},
+		{name: "合法 JSON 无消息字段回退原文并保留结构", body: `{"api_key":"abc123xyz","error":{"code":401}}`, want: `{"api_key":"***","error":{"code":401}}`},
+		{name: "Authorization Bearer 与大小写 sk 前缀脱敏", body: `Authorization: Bearer abc.def SK-ABCDEFGH1234 sk_live_abcdefgh1234 Basic dXNlcjpwYXNz`, want: `Authorization: Bearer *** *** *** Basic ***`},
+		{name: "压缩空白与密钥脱敏", body: "  bad\n\tBearer abc.123  secret: mysec  token=\"tok99\"  k-plain  ", apiKey: "k-plain", want: "bad Bearer *** secret: *** token=\"***\" ***"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, extractUpstreamMessage([]byte(tc.body), tc.apiKey))
 		})
 	}
+
+	t.Run("超过 64 KiB 的响应体只处理前缀并安全回退截断", func(t *testing.T) {
+		oversized := `{"api_key":"abc123xyz","pad":"` + strings.Repeat("a", maxUpstreamMessageBodyBytes+1024) + `","error":{"message":"unreachable"}}`
+		got := extractUpstreamMessage([]byte(oversized), "")
+		assert.NotContains(t, got, "abc123xyz")
+		assert.True(t, strings.HasPrefix(got, `{"api_key":"***","pad":"`))
+		assert.LessOrEqual(t, len([]rune(got)), 200)
+		assert.True(t, strings.HasSuffix(got, "…"))
+	})
 }
 
 func TestKieSub2APIAndUploadRejectPreserveUpstreamDetails(t *testing.T) {

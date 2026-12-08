@@ -65,14 +65,19 @@ func asyncUpstreamError(status int, code, message string, retryable bool, upstre
 	}
 }
 
+const maxUpstreamMessageBodyBytes = 64 << 10
+
 var (
-	upstreamBearerPattern = regexp.MustCompile(`(?i)bearer\s+\S+`)
-	upstreamSKPattern     = regexp.MustCompile(`sk-[A-Za-z0-9_\-]{8,}`)
-	upstreamSecretPattern = regexp.MustCompile(`(?i)(api[_-]?key|token|secret)["'=:\s]+\S+`)
+	upstreamBearerPattern = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[^\s"',;}\]]+`)
+	upstreamSKPattern     = regexp.MustCompile(`(?i)\bsk[-_][A-Za-z0-9_\-]{8,}`)
+	upstreamSecretPattern = regexp.MustCompile(`(?i)\b(api(?:[_-]?|\s+)key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret)(["']?\s*[:=]\s*["']?)[^\s"',;}\]]+`)
 )
 
 // extractUpstreamMessage 从上游响应体提取错误原话，脱敏密钥并截断到 200 字符。
 func extractUpstreamMessage(body []byte, apiKey string) string {
+	if len(body) > maxUpstreamMessageBodyBytes {
+		body = body[:maxUpstreamMessageBodyBytes]
+	}
 	var text string
 	if gjson.ValidBytes(body) {
 		for _, path := range []string{"error.message", "error.msg", "message", "msg", "detail", "error"} {
@@ -94,9 +99,9 @@ func extractUpstreamMessage(body []byte, apiKey string) string {
 	if text == "" {
 		return ""
 	}
-	text = upstreamBearerPattern.ReplaceAllString(text, "***")
+	text = upstreamBearerPattern.ReplaceAllString(text, "${1} ***")
 	text = upstreamSKPattern.ReplaceAllString(text, "***")
-	text = upstreamSecretPattern.ReplaceAllString(text, "***")
+	text = upstreamSecretPattern.ReplaceAllString(text, "${1}${2}***")
 	if runes := []rune(text); len(runes) > 200 {
 		return string(runes[:199]) + "…"
 	}

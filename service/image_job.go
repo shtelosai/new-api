@@ -58,6 +58,9 @@ func NewImageJobService(dataDir string, client *http.Client) (*ImageJobService, 
 			return nil, errors.New("异步图片主库 DDL 尚未执行")
 		}
 	}
+	if !model.DB.Migrator().HasColumn(&model.ImageJob{}, "channel_rejects") {
+		return nil, errors.New("异步图片主库 DDL 尚未执行：缺少 channel_rejects 列")
+	}
 	if !model.LOG_DB.Migrator().HasTable(&model.ImageJobLogReceipt{}) {
 		return nil, errors.New("异步图片日志 DDL 尚未执行")
 	}

@@ -403,3 +403,36 @@ func TestImageJobChannelRejectsToleratesCorruptColumnAndOmitsEmptyUpstreamFields
 	assert.Zero(t, rejects[0].UpstreamStatus)
 	assert.Empty(t, rejects[0].UpstreamMessage)
 }
+
+func TestImageJobChannelRejectsHandlesNullHistoricalRow(t *testing.T) {
+	s, token, _ := imageJobServiceFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		require.NoError(t, common.DecodeJson(r.Body, &body))
+		imageJobJSON(w, http.StatusAccepted, map[string]any{
+			"id":               body["job_id"],
+			"status":           "failed",
+			"error_code":       "kie_submit_rejected",
+			"retryable":        true,
+			"upstream_status":  402,
+			"upstream_message": "余额不足",
+		})
+	})
+
+	jobID := createImageJobs(t, s, token.Id, "null-rejects", 1)[0]
+	require.NoError(t, model.DB.Exec("UPDATE image_jobs SET channel_rejects = NULL WHERE id = ?", jobID).Error)
+	var isNull int
+	require.NoError(t, model.DB.Raw("SELECT channel_rejects IS NULL FROM image_jobs WHERE id = ?", jobID).Scan(&isNull).Error)
+	require.Equal(t, 1, isNull)
+
+	require.NoError(t, s.RunOnce(context.Background()))
+	current, err := model.GetImageJob(context.Background(), token.Id, jobID)
+	require.NoError(t, err)
+	assert.Equal(t, "queued", current.Status)
+	var rejects []model.ImageJobChannelReject
+	require.NoError(t, common.UnmarshalJsonStr(current.ChannelRejects, &rejects))
+	require.Len(t, rejects, 1)
+	assert.Equal(t, 3, rejects[0].ChannelID)
+	assert.Equal(t, "kie_submit_rejected", rejects[0].ErrorCode)
+	assert.Equal(t, 402, rejects[0].UpstreamStatus)
+	assert.Equal(t, "余额不足", rejects[0].UpstreamMessage)
+}

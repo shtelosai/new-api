@@ -361,19 +361,24 @@ func (m *AsyncManager) save(task *asyncTask) error {
 	return m.db.Save(task).Error
 }
 func (m *AsyncManager) fail(task *asyncTask, code string, unknown, retryable bool) error {
+	return m.failWithUpstream(task, code, unknown, retryable, 0, "")
+}
+
+func (m *AsyncManager) failError(task *asyncTask, e *AsyncError, unknown, retryable bool) error {
+	return m.failWithUpstream(task, e.Code, unknown, retryable, e.UpstreamStatus, e.UpstreamMessage)
+}
+
+// failWithUpstream 统一落库失败状态，避免非上游失败残留旧的 upstream 诊断字段。
+func (m *AsyncManager) failWithUpstream(task *asyncTask, code string, unknown, retryable bool, upstreamStatus int, upstreamMessage string) error {
 	task.Status = "failed"
 	if unknown {
 		task.Status = "unknown"
 	}
 	task.ErrorCode = code
 	task.Retryable = retryable && task.ProviderTaskID == ""
+	task.UpstreamStatus = upstreamStatus
+	task.UpstreamMessage = upstreamMessage
 	return m.save(task)
-}
-
-func (m *AsyncManager) failError(task *asyncTask, e *AsyncError, unknown, retryable bool) error {
-	task.UpstreamStatus = e.UpstreamStatus
-	task.UpstreamMessage = e.UpstreamMessage
-	return m.fail(task, e.Code, unknown, retryable)
 }
 
 func (m *AsyncManager) advance(ctx context.Context, task *asyncTask) error {
