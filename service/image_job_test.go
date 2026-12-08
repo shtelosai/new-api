@@ -564,3 +564,48 @@ func TestSupergptResultChecksRatioAndRejectsDownscale(t *testing.T) {
 	_, _, err = ValidateImageJobResult(imageJobPNG(t, 1536, 864), model.ImageJobRequest{Size: "16:9", Resolution: "2k"}, "supergpt")
 	assert.Error(t, err)
 }
+
+func TestImageJobCapabilitiesKieVersionSupport(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		version  string
+		wantMask bool
+		want54   bool
+	}{
+		{name: "仅 Kie 2.6", version: "2.6", wantMask: true, want54: true},
+		{name: "仅 Kie 2.5", version: "2.5", wantMask: false, want54: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, token, _ := imageJobServiceFixture(t, nil)
+			currentImageJobService.Store(s)
+			t.Cleanup(func() { currentImageJobService.Store(nil) })
+			for _, table := range []any{&model.TokenModelChannel{}, &model.Ability{}, &model.Channel{}} {
+				require.NoError(t, model.DB.Where("1 = 1").Delete(table).Error)
+			}
+			name := "twork-image-sunburst-async"
+			ch := model.Channel{
+				Id:      40,
+				Status:  common.ChannelStatusEnabled,
+				Key:     "private-adapter-key",
+				BaseURL: common.GetPointer("http://adapter.example/kie"),
+				Group:   "default",
+				Models:  name,
+				Setting: common.GetPointer(`{"twork_runtime":"image_async","twork_image_provider":"kie","twork_image_family":"sunburst","twork_image_version":"` + tc.version + `"}`),
+			}
+			require.NoError(t, model.DB.Create(&ch).Error)
+			require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: name, ChannelId: ch.Id, Enabled: true}).Error)
+			require.NoError(t, model.DB.Create(&model.TokenModelChannel{TokenId: token.Id, ModelId: name, ChannelId: ch.Id}).Error)
+
+			caps := ImageJobCapabilities(context.Background(), token.Id)
+			assert.Equal(t, true, caps["async"])
+			supports := caps["supports"].(map[string]bool)
+			assert.Equal(t, tc.wantMask, supports["mask"])
+			sizes := caps["sizes"].([]string)
+			if tc.want54 {
+				assert.Contains(t, sizes, "5:4")
+			} else {
+				assert.NotContains(t, sizes, "5:4")
+			}
+		})
+	}
+}

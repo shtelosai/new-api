@@ -68,6 +68,10 @@ func TestKieTaskMapsFamiliesAndEditInputs(t *testing.T) {
 			assert.Equal(t, expected, gjson.GetBytes(b, "input.resolution").String())
 			assert.Equal(t, "1:1", gjson.GetBytes(b, "input.aspect_ratio").String())
 			assert.Equal(t, "transparent", gjson.GetBytes(b, "input.background").String())
+			assert.False(t, gjson.GetBytes(b, "input.quality").Exists())
+			assert.False(t, gjson.GetBytes(b, "input.output_format").Exists())
+			assert.False(t, gjson.GetBytes(b, "input.output_compression").Exists())
+			assert.False(t, gjson.GetBytes(b, "input.mask_url").Exists())
 			io.WriteString(w, `{"code":200,"data":{"taskId":"kie_abc"}}`)
 		case "/api/v1/jobs/recordInfo":
 			assert.Equal(t, "kie_abc", r.URL.Query().Get("taskId"))
@@ -225,6 +229,10 @@ func TestAsyncRejectsUnsupportedAndInvalidBeforeSubmission(t *testing.T) {
 		{"unknown family", func(r *AsyncRequest) { r.Model = "gpt-image-unknown" }, "invalid_request_error", false},
 		{"compression", func(r *AsyncRequest) { n := 101; r.OutputCompression = &n; r.OutputFormat = "jpeg" }, "invalid_request_error", false},
 		{"mask", func(r *AsyncRequest) { r.MaskURL = "https://example.com/mask.png" }, "invalid_request_error", false},
+		{"mask with reference", func(r *AsyncRequest) {
+			r.ImageURLs = []string{"https://example.com/ref.png"}
+			r.MaskURL = "https://example.com/mask.png"
+		}, "unsupported_image_options", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			req := base
@@ -1195,5 +1203,185 @@ func TestKieSub2APIAndUploadRejectPreserveUpstreamDetails(t *testing.T) {
 		assert.True(t, task.Retryable)
 		assert.Equal(t, 429, task.UpstreamStatus)
 		assert.Equal(t, "rate limit exceeded", task.UpstreamMessage)
+	})
+}
+
+func TestKie26MapsModelsForwardsOptionsAndValidatesRatios(t *testing.T) {
+	refPicture := asyncPicture(t, 128, 128)
+	maskPicture := asyncPicture(t, 64, 64)
+	refDataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(refPicture)
+	maskDataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(maskPicture)
+
+	t.Run("2.6 四种模型映射与基础字段", func(t *testing.T) {
+		var seenModels []string
+		var uploads atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/file-stream-upload":
+				uploads.Add(1)
+				_, _ = io.WriteString(w, `{"success":true,"code":200,"data":{"downloadUrl":"https://files.example/ref26.png"}}`)
+			case "/api/v1/jobs/createTask":
+				b, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				model := gjson.GetBytes(b, "model").String()
+				seenModels = append(seenModels, model)
+				expectedRes := "1K"
+				if strings.Contains(model, "sunburst") {
+					expectedRes = "4K"
+				}
+				assert.Equal(t, expectedRes, gjson.GetBytes(b, "input.resolution").String())
+				assert.Equal(t, "5:4", gjson.GetBytes(b, "input.aspect_ratio").String())
+				if strings.Contains(model, "image-to-image") {
+					assert.Equal(t, "https://files.example/ref26.png", gjson.GetBytes(b, "input.input_urls.0").String())
+				} else {
+					assert.False(t, gjson.GetBytes(b, "input.input_urls").Exists())
+				}
+				_, _ = io.WriteString(w, `{"code":200,"data":{"taskId":"kie26_abc"}}`)
+			default:
+				t.Errorf("意外请求 %s", r.URL.Path)
+				w.WriteHeader(404)
+			}
+		}))
+		defer upstream.Close()
+		provider := &Kie{BaseURL: upstream.URL, UploadBaseURL: upstream.URL, Key: "supplier-key", Client: upstream.Client()}
+		for _, family := range []string{"flare", "sunburst"} {
+			for _, edit := range []bool{false, true} {
+				res := "1k"
+				if family == "sunburst" {
+					res = "4k"
+				}
+				req := &AsyncRequest{JobID: "job26", Model: "gpt-image-2.6-" + family, Prompt: "杯子", Size: "5:4", Resolution: res}
+				if edit {
+					req.ImageURLs = []string{refDataURL}
+				}
+				require.Nil(t, provider.ValidateTask(req))
+				id, err := provider.SubmitTask(context.Background(), req)
+				require.Nil(t, err)
+				assert.Equal(t, "kie26_abc", id)
+			}
+		}
+		assert.Equal(t, []string{
+			"gpt-image-2-6/flare-text-to-image",
+			"gpt-image-2-6/flare-image-to-image",
+			"gpt-image-2-6/sunburst-text-to-image",
+			"gpt-image-2-6/sunburst-image-to-image",
+		}, seenModels)
+		assert.Equal(t, int32(2), uploads.Load())
+	})
+
+	t.Run("2.6 新参数透传与蒙版上传", func(t *testing.T) {
+		var payloads [][]byte
+		var uploadedFiles [][]byte
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/file-stream-upload":
+				require.NoError(t, r.ParseMultipartForm(1<<20))
+				defer r.MultipartForm.RemoveAll()
+				f, _, err := r.FormFile("file")
+				require.NoError(t, err)
+				defer f.Close()
+				b, err := io.ReadAll(f)
+				require.NoError(t, err)
+				uploadedFiles = append(uploadedFiles, b)
+				url := fmt.Sprintf("https://files.example/upload-%d.png", len(uploadedFiles))
+				_, _ = io.WriteString(w, `{"success":true,"code":200,"data":{"downloadUrl":"`+url+`"}}`)
+			case "/api/v1/jobs/createTask":
+				b, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				payloads = append(payloads, b)
+				_, _ = io.WriteString(w, `{"code":200,"data":{"taskId":"kie26_opt"}}`)
+			default:
+				t.Errorf("意外请求 %s", r.URL.Path)
+				w.WriteHeader(404)
+			}
+		}))
+		defer upstream.Close()
+		provider := &Kie{BaseURL: upstream.URL, UploadBaseURL: upstream.URL, Key: "supplier-key", Client: upstream.Client()}
+
+		compression := 80
+		webpReq := &AsyncRequest{
+			JobID:             "job26-webp",
+			Model:             "gpt-image-2.6-sunburst",
+			Prompt:            "杯子",
+			Size:              "5:4",
+			Resolution:        "2k",
+			Quality:           "xhigh",
+			OutputFormat:      "webp",
+			OutputCompression: &compression,
+		}
+		id, err := provider.SubmitTask(context.Background(), webpReq)
+		require.Nil(t, err)
+		assert.Equal(t, "kie26_opt", id)
+
+		maskReq := &AsyncRequest{
+			JobID:        "job26-mask",
+			Model:        "gpt-image-2.6-sunburst",
+			Prompt:       "换背景",
+			Size:         "3:1",
+			Resolution:   "2k",
+			Quality:      "xhigh",
+			OutputFormat: "png",
+			Background:   "transparent",
+			ImageURLs:    []string{refDataURL},
+			MaskURL:      maskDataURL,
+		}
+		id, err = provider.SubmitTask(context.Background(), maskReq)
+		require.Nil(t, err)
+		assert.Equal(t, "kie26_opt", id)
+
+		require.Len(t, payloads, 2)
+		assert.Equal(t, "xhigh", gjson.GetBytes(payloads[0], "input.quality").String())
+		assert.Equal(t, "webp", gjson.GetBytes(payloads[0], "input.output_format").String())
+		assert.Equal(t, int64(80), gjson.GetBytes(payloads[0], "input.output_compression").Int())
+		assert.False(t, gjson.GetBytes(payloads[0], "input.mask_url").Exists())
+
+		require.Len(t, uploadedFiles, 2)
+		assert.Equal(t, refPicture, uploadedFiles[0])
+		assert.Equal(t, maskPicture, uploadedFiles[1])
+		assert.Equal(t, "gpt-image-2-6/sunburst-image-to-image", gjson.GetBytes(payloads[1], "model").String())
+		assert.Equal(t, "transparent", gjson.GetBytes(payloads[1], "input.background").String())
+		assert.Equal(t, "png", gjson.GetBytes(payloads[1], "input.output_format").String())
+		assert.Equal(t, "https://files.example/upload-1.png", gjson.GetBytes(payloads[1], "input.input_urls.0").String())
+		assert.Equal(t, "https://files.example/upload-2.png", gjson.GetBytes(payloads[1], "input.mask_url").String())
+	})
+
+	t.Run("2.6 蒙版上传失败返回可改投错误且不提交生成", func(t *testing.T) {
+		var uploads, submits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/file-stream-upload":
+				if uploads.Add(1) == 1 {
+					_, _ = io.WriteString(w, `{"success":true,"code":200,"data":{"downloadUrl":"https://files.example/ref.png"}}`)
+					return
+				}
+				w.WriteHeader(502)
+				_, _ = io.WriteString(w, `{"msg":"upload failed"}`)
+			case "/api/v1/jobs/createTask":
+				submits.Add(1)
+				w.WriteHeader(500)
+			}
+		}))
+		defer upstream.Close()
+		provider := &Kie{BaseURL: upstream.URL, UploadBaseURL: upstream.URL, Key: "supplier-key", Client: upstream.Client()}
+		req := &AsyncRequest{JobID: "job26-mask-fail", Model: "gpt-image-2.6-flare", Prompt: "杯子", Size: "1:1", Resolution: "1k", ImageURLs: []string{refDataURL}, MaskURL: maskDataURL}
+		_, e := provider.SubmitTask(context.Background(), req)
+		require.NotNil(t, e)
+		assert.Equal(t, "image_upload_failed", e.Code)
+		assert.True(t, e.Retryable)
+		assert.Equal(t, int32(2), uploads.Load())
+		assert.Zero(t, submits.Load())
+	})
+
+	t.Run("2.6 比例校验", func(t *testing.T) {
+		provider := &Kie{}
+		for _, ratio := range []string{"5:4", "3:1"} {
+			req := &AsyncRequest{JobID: "job26-ratio", Model: "gpt-image-2.6-flare", Prompt: "杯子", Size: ratio, Resolution: "1k"}
+			assert.Nil(t, provider.ValidateTask(req), ratio)
+		}
+		rejected := &AsyncRequest{JobID: "job26-ratio", Model: "gpt-image-2.6-flare", Prompt: "杯子", Size: "27:16", Resolution: "1k"}
+		e := provider.ValidateTask(rejected)
+		require.NotNil(t, e)
+		assert.Equal(t, "unsupported_image_options", e.Code)
+		assert.True(t, e.Retryable)
 	})
 }

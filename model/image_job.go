@@ -309,6 +309,10 @@ func imageJobChannels(db *gorm.DB, tokenID int, r ImageJobRequest) ([]*Channel, 
 		if err != nil {
 			continue
 		}
+		version, err := ch.ImageJobVersion()
+		if err != nil {
+			continue
+		}
 		channelModel := "twork-image-" + family + "-async"
 		if token.ModelLimitsEnabled && !token.GetModelLimitsMap()[channelModel] {
 			continue
@@ -334,7 +338,7 @@ func imageJobChannels(db *gorm.DB, tokenID int, r ImageJobRequest) ([]*Channel, 
 		if provider == "supergpt" && (r.Background == "transparent" || r.OutputCompression != nil || !stringsIn([]string{"", "png"}, r.OutputFormat) || !stringsIn([]string{"", "low", "medium", "high"}, r.Quality)) {
 			continue
 		}
-		if provider == "kie" && (r.MaskURL != "" || r.Quality != "" || !stringsIn([]string{"", "png", "jpeg"}, r.OutputFormat) || r.OutputCompression != nil || !ImageJobKieSize(r.Size)) {
+		if provider == "kie" && version == "2.5" && (r.MaskURL != "" || r.Quality != "" || !stringsIn([]string{"", "png", "jpeg"}, r.OutputFormat) || r.OutputCompression != nil || !ImageJobKieSize(version, r.Size)) {
 			continue
 		}
 		var disabled int64
@@ -518,7 +522,10 @@ func UpdateImageJobLease(ctx context.Context, job *ImageJob, fields map[string]a
 	return nil
 }
 
-func ImageJobKieSize(size string) bool {
+func ImageJobKieSize(version, size string) bool {
+	if version == "2.6" {
+		return stringsIn(ImageJobSizes, size)
+	}
 	return stringsIn([]string{"1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16", "21:9"}, size)
 }
 

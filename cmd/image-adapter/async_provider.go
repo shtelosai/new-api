@@ -120,7 +120,37 @@ type AsyncProvider interface {
 var asyncIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 var providerIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,160}$`)
 var asyncRatios = map[string]bool{"auto": true, "1:1": true, "3:2": true, "2:3": true, "4:3": true, "3:4": true, "5:4": true, "4:5": true, "16:9": true, "9:16": true, "2:1": true, "1:2": true, "21:9": true, "9:21": true, "3:1": true, "1:3": true, "27:16": true, "16:27": true, "9:8": true, "8:9": true}
-var kieRatios = map[string]bool{"auto": true, "1:1": true, "3:2": true, "2:3": true, "4:3": true, "3:4": true, "16:9": true, "9:16": true, "21:9": true, "27:16": true, "16:27": true, "9:8": true, "8:9": true}
+
+type kieSpec struct {
+	ratios map[string]bool
+	model  func(family, task string) string // task = "text-to-image" | "image-to-image"
+	native bool                             // true=质量/格式/压缩/蒙版原样透传给 Kie（2.6）
+}
+
+var kieSpecs = map[string]kieSpec{
+	"2.5": {
+		ratios: map[string]bool{"auto": true, "1:1": true, "3:2": true, "2:3": true, "4:3": true, "3:4": true, "16:9": true, "9:16": true, "21:9": true, "27:16": true, "16:27": true, "9:8": true, "8:9": true},
+		model:  func(family, task string) string { return "gpt-image-2-5-" + family + "-" + task },
+	},
+	"2.6": {
+		ratios: map[string]bool{"auto": true, "1:1": true, "3:2": true, "2:3": true, "4:3": true, "3:4": true, "5:4": true, "4:5": true, "16:9": true, "9:16": true, "2:1": true, "1:2": true, "21:9": true, "9:21": true, "3:1": true, "1:3": true},
+		model:  func(family, task string) string { return "gpt-image-2-6/" + family + "-" + task },
+		native: true,
+	},
+}
+
+func kieModelSpec(model string) (kieSpec, string, bool) {
+	rest, ok := strings.CutPrefix(model, "gpt-image-")
+	if !ok {
+		return kieSpec{}, "", false
+	}
+	version, family, ok := strings.Cut(rest, "-")
+	if !ok || (family != "flare" && family != "sunburst") {
+		return kieSpec{}, "", false
+	}
+	spec, ok := kieSpecs[version]
+	return spec, family, ok
+}
 
 func validateAsyncRequest(r *AsyncRequest) *AsyncError {
 	// 具体路由能用哪些模型由配置里的 models 决定，这里只限定 GPT Image 2.5/2.6 两个家族。
@@ -373,7 +403,11 @@ func (p *Kie) ValidateTask(r *AsyncRequest) *AsyncError {
 	if err := validateAsyncRequest(r); err != nil {
 		return err
 	}
-	if !kieRatios[r.Size] || (r.OutputFormat != "" && r.OutputFormat != "png" && r.OutputFormat != "jpeg") || r.OutputCompression != nil || r.Quality != "" || r.MaskURL != "" {
+	spec, _, ok := kieModelSpec(r.Model)
+	if !ok || !spec.ratios[r.Size] {
+		return asyncError(400, "unsupported_image_options", "本渠道不支持指定比例、格式、压缩、质量或蒙版参数", true)
+	}
+	if !spec.native && ((r.OutputFormat != "" && r.OutputFormat != "png" && r.OutputFormat != "jpeg") || r.OutputCompression != nil || r.Quality != "" || r.MaskURL != "") {
 		return asyncError(400, "unsupported_image_options", "本渠道不支持指定比例、格式、压缩、质量或蒙版参数", true)
 	}
 	return nil
@@ -382,14 +416,28 @@ func (p *Kie) SubmitTask(ctx context.Context, r *AsyncRequest) (string, *AsyncEr
 	if err := p.ValidateTask(r); err != nil {
 		return "", err
 	}
-	family := strings.TrimPrefix(r.Model, "gpt-image-2.5-")
-	model := "gpt-image-2-5-" + family + "-text-to-image"
+	spec, family, _ := kieModelSpec(r.Model)
+	task := "text-to-image"
+	if len(r.ImageURLs) > 0 {
+		task = "image-to-image"
+	}
+	model := spec.model(family, task)
 	input := map[string]any{"prompt": r.Prompt, "aspect_ratio": r.Size, "resolution": strings.ToUpper(r.Resolution)}
 	if r.Background != "" {
 		input["background"] = r.Background
 	}
+	if spec.native {
+		if r.Quality != "" {
+			input["quality"] = r.Quality
+		}
+		if r.OutputFormat != "" {
+			input["output_format"] = r.OutputFormat
+		}
+		if r.OutputCompression != nil {
+			input["output_compression"] = *r.OutputCompression
+		}
+	}
 	if len(r.ImageURLs) > 0 {
-		model = "gpt-image-2-5-" + family + "-image-to-image"
 		base := p.UploadBaseURL
 		if base == "" {
 			base = p.BaseURL
@@ -403,6 +451,13 @@ func (p *Kie) SubmitTask(ctx context.Context, r *AsyncRequest) (string, *AsyncEr
 			urls = append(urls, value)
 		}
 		input["input_urls"] = urls
+		if spec.native && r.MaskURL != "" {
+			maskURL, e := uploadAsyncInput(ctx, p.Client, base+"/api/file-stream-upload", p.Key, r.MaskURL, true)
+			if e != nil {
+				return "", e
+			}
+			input["mask_url"] = maskURL
+		}
 	}
 	payload := map[string]any{"model": model, "input": input}
 	if p.CallbackURL != "" && p.WebhookKey != "" {

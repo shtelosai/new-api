@@ -681,3 +681,59 @@ func TestImageJobVersionRejectsUnknownValues(t *testing.T) {
 		assert.Error(t, err, setting)
 	}
 }
+
+func TestImageJobKie26FilteringAndOrdering(t *testing.T) {
+	token, _ := imageJobFixture(t)
+	require.NoError(t, DB.Exec("DELETE FROM channels").Error)
+	require.NoError(t, DB.Exec("DELETE FROM abilities").Error)
+	require.NoError(t, DB.Exec("DELETE FROM token_model_channels").Error)
+	for _, c := range []struct {
+		id       int
+		provider string
+		family   string
+		version  string
+		priority int64
+	}{
+		{301, "apimart", "sunburst", "2.6", 500},
+		{302, "kie", "sunburst", "2.6", 400},
+		{303, "supergpt", "sunburst", "2.6", 300},
+		{304, "kie", "sunburst", "", 900},
+	} {
+		name := "twork-image-" + c.family + "-async"
+		setting := `{"twork_runtime":"image_async","twork_image_provider":"` + c.provider + `","twork_image_family":"` + c.family + `"`
+		if c.version != "" {
+			setting += `,"twork_image_version":"` + c.version + `"`
+		}
+		channel := Channel{Id: c.id, Status: common.ChannelStatusEnabled, Models: name, Group: "default", Key: "test", BaseURL: common.GetPointer("http://127.0.0.1:8320/" + c.provider), Priority: common.GetPointer(c.priority), Setting: common.GetPointer(setting + "}")}
+		require.NoError(t, DB.Create(&channel).Error)
+		require.NoError(t, DB.Create(&Ability{Group: "default", Model: name, ChannelId: c.id, Enabled: true}).Error)
+		require.NoError(t, DB.Create(&TokenModelChannel{TokenId: token.Id, ModelId: name, ChannelId: c.id}).Error)
+	}
+	ids := func(r ImageJobRequest) []int {
+		channels, err := ImageJobChannels(context.Background(), token.Id, r)
+		require.NoError(t, err)
+		out := make([]int, 0, len(channels))
+		for _, ch := range channels {
+			out = append(out, ch.Id)
+		}
+		return out
+	}
+
+	// 同为 2.6 sunburst 时按优先级 apimart → kie → supergpt，2.5 渠道排在所有 2.6 之后。
+	assert.Equal(t, []int{301, 302, 303, 304}, ids(ImageJobRequest{Resolution: "1k", Size: "1:1"}))
+
+	// 全特性请求：Kie 2.6 选中，Kie 2.5 与 supergpt 被过滤。
+	full := ImageJobRequest{
+		Resolution:        "2k",
+		Size:              "5:4",
+		Quality:           "high",
+		OutputFormat:      "webp",
+		OutputCompression: common.GetPointer(80),
+		Background:        "transparent",
+		ImageURLs:         []string{"https://example.test/ref.png"},
+		MaskURL:           "https://example.test/mask.png",
+	}
+	assert.Equal(t, []int{301, 302}, ids(full))
+	assert.True(t, ImageJobKieSize("2.6", "5:4"))
+	assert.False(t, ImageJobKieSize("2.5", "5:4"))
+}

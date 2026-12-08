@@ -253,15 +253,16 @@ func ImageJobCapabilities(ctx context.Context, tokenID int) map[string]any {
 		resolutions = append(resolutions, res)
 		for _, ch := range channels {
 			provider, _, _ := ch.ImageJobProvider()
+			version, _ := ch.ImageJobVersion()
 			for _, size := range model.ImageJobSizes {
-				if (provider != "kie" || model.ImageJobKieSize(size)) && (provider != "sub2api" || common.Sub2APIImageRatio(size)) {
+				if (provider != "kie" || model.ImageJobKieSize(version, size)) && (provider != "sub2api" || common.Sub2APIImageRatio(size)) {
 					sizeSet[size] = true
 				}
 			}
 			if provider != "sub2api" {
 				edit = true
 			}
-			if provider == "apimart" {
+			if provider == "apimart" || (provider == "kie" && version == "2.6") {
 				mask = true
 			}
 		}
