@@ -89,7 +89,7 @@ func TestKieTaskMapsFamiliesAndEditInputs(t *testing.T) {
 			if family == "sunburst" {
 				resolution = "4k"
 			}
-			req := &AsyncRequest{JobID: "job", Model: "gpt-image-2.5-" + family, Prompt: "杯子", Size: "1:1", Resolution: resolution, Background: "transparent"}
+			req := &AsyncRequest{JobID: "job", Model: "gpt-image-2.5-" + family, Prompt: "杯子", Size: "1:1", Resolution: resolution, Background: "transparent", OutputFormat: "png"}
 			if edit {
 				req.ImageURLs = []string{"data:image/png;base64," + base64.StdEncoding.EncodeToString(picture)}
 			}
