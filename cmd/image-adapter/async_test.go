@@ -5,19 +5,24 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"image"
 	"image/png"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1384,4 +1389,204 @@ func TestKie26MapsModelsForwardsOptionsAndValidatesRatios(t *testing.T) {
 		assert.Equal(t, "unsupported_image_options", e.Code)
 		assert.True(t, e.Retryable)
 	})
+}
+
+func TestRequestNeverSent(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		want       bool
+		wantReason string
+	}{
+		{
+			name:       "DNSError",
+			err:        &net.DNSError{Err: "no such host", Name: "api.kie.ai", IsNotFound: true},
+			want:       true,
+			wantReason: "域名解析失败",
+		},
+		{
+			name: "包装在 url.Error 与 dial OpError 里的 DNSError",
+			err: &url.Error{
+				Op:  "Post",
+				URL: "https://api.kie.ai/api/v1/jobs/createTask",
+				Err: &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "api.kie.ai", IsNotFound: true}},
+			},
+			want:       true,
+			wantReason: "域名解析失败",
+		},
+		{
+			name:       "dial OpError 包 ECONNREFUSED",
+			err:        &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}},
+			want:       true,
+			wantReason: "连接被拒绝",
+		},
+		{
+			name:       "dial OpError 超时",
+			err:        &net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded},
+			want:       true,
+			wantReason: "连接超时",
+		},
+		{
+			name:       "proxyconnect OpError",
+			err:        &net.OpError{Op: "proxyconnect", Net: "tcp", Err: errors.New("proxy refused")},
+			want:       true,
+			wantReason: "代理连接失败",
+		},
+		{
+			name:       "TLS 证书校验错误",
+			err:        &tls.CertificateVerificationError{Err: errors.New("x509: certificate signed by unknown authority")},
+			want:       true,
+			wantReason: "TLS 证书校验失败",
+		},
+		{
+			name: "io.ErrUnexpectedEOF",
+			err:  io.ErrUnexpectedEOF,
+			want: false,
+		},
+		{
+			name: "非 dial 的 context.DeadlineExceeded",
+			err:  &url.Error{Op: "Post", URL: "https://api.kie.ai/api/v1/jobs/createTask", Err: context.DeadlineExceeded},
+			want: false,
+		},
+		{
+			name: "read OpError",
+			err:  &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET},
+			want: false,
+		},
+		{
+			name: "nil",
+			err:  nil,
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, requestNeverSent(tc.err))
+			if tc.want {
+				assert.Equal(t, tc.wantReason, requestNeverSentReason(tc.err))
+			}
+		})
+	}
+}
+
+func TestSubmitTaskUnreachableAndPostSendDisconnect(t *testing.T) {
+	dnsFailClient := func(host string) *http.Client {
+		return &http.Client{
+			Transport: &http.Transport{
+				Proxy: nil,
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					return nil, &net.OpError{
+						Op:  "dial",
+						Net: "tcp",
+						Err: &net.DNSError{Err: "no such host", Name: host, IsNotFound: true},
+					}
+				},
+			},
+		}
+	}
+
+	t.Run("Kie DNS 失败判为明确未受理", func(t *testing.T) {
+		p := &Kie{BaseURL: "https://api.kie.ai", Key: "kie-key", Client: dnsFailClient("api.kie.ai")}
+		_, e := p.SubmitTask(context.Background(), &AsyncRequest{JobID: "kie-dns", Model: "gpt-image-2.5-flare", Prompt: "猫", Size: "1:1", Resolution: "1k"})
+		require.NotNil(t, e)
+		assert.Equal(t, 502, e.Status)
+		assert.Equal(t, "kie_submit_rejected", e.Code)
+		assert.True(t, e.Retryable)
+		assert.False(t, e.Unknown)
+		assert.Equal(t, 0, e.UpstreamStatus)
+		assert.Equal(t, "域名解析失败", e.UpstreamMessage)
+		assert.NotContains(t, e.UpstreamMessage, "api.kie.ai")
+	})
+
+	t.Run("Kie 连接被拒判为明确未受理", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		addr := ln.Addr().String()
+		require.NoError(t, ln.Close())
+
+		p := &Kie{
+			BaseURL: "http://" + addr,
+			Key:     "kie-key",
+			Client:  &http.Client{Transport: &http.Transport{Proxy: nil}},
+		}
+		_, e := p.SubmitTask(context.Background(), &AsyncRequest{JobID: "kie-refused", Model: "gpt-image-2.5-flare", Prompt: "猫", Size: "1:1", Resolution: "1k"})
+		require.NotNil(t, e)
+		assert.Equal(t, 502, e.Status)
+		assert.Equal(t, "kie_submit_rejected", e.Code)
+		assert.True(t, e.Retryable)
+		assert.False(t, e.Unknown)
+		assert.Equal(t, 0, e.UpstreamStatus)
+		assert.Equal(t, "连接被拒绝", e.UpstreamMessage)
+		assert.NotContains(t, e.UpstreamMessage, addr)
+	})
+
+	t.Run("Kie 请求已发出后直接断开仍为提交结果未知", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			hj, ok := w.(http.Hijacker)
+			require.True(t, ok)
+			conn, _, err := hj.Hijack()
+			require.NoError(t, err)
+			_ = conn.Close()
+		}))
+		defer upstream.Close()
+
+		p := &Kie{BaseURL: upstream.URL, Key: "kie-key", Client: upstream.Client()}
+		_, e := p.SubmitTask(context.Background(), &AsyncRequest{JobID: "kie-hijack", Model: "gpt-image-2.5-flare", Prompt: "猫", Size: "1:1", Resolution: "1k"})
+		require.NotNil(t, e)
+		assert.Equal(t, "image_submission_unknown", e.Code)
+		assert.True(t, e.Unknown)
+		assert.False(t, e.Retryable)
+	})
+
+	t.Run("APIMart DNS 失败判为明确未受理", func(t *testing.T) {
+		p := &APIMart{BaseURL: "https://api.apimart.ai/v1", Key: "apimart-key", Client: dnsFailClient("api.apimart.ai")}
+		_, e := p.SubmitTask(context.Background(), &AsyncRequest{JobID: "apimart-dns", Model: "gpt-image-2.5-sunburst", Prompt: "猫", Size: "1:1", Resolution: "1k"})
+		require.NotNil(t, e)
+		assert.Equal(t, 502, e.Status)
+		assert.Equal(t, "apimart_submit_rejected", e.Code)
+		assert.True(t, e.Retryable)
+		assert.False(t, e.Unknown)
+		assert.Equal(t, 0, e.UpstreamStatus)
+		assert.Equal(t, "域名解析失败", e.UpstreamMessage)
+		assert.NotContains(t, e.UpstreamMessage, "api.apimart.ai")
+	})
+}
+
+func TestAsyncStoreKieSubmitDNSFailureMarksRetryableFailed(t *testing.T) {
+	provider := &Kie{
+		BaseURL: "https://api.kie.ai",
+		Key:     "kie-key",
+		Client: &http.Client{
+			Transport: &http.Transport{
+				Proxy: nil,
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					return nil, &net.OpError{
+						Op:  "dial",
+						Net: "tcp",
+						Err: &net.DNSError{Err: "no such host", Name: "api.kie.ai", IsNotFound: true},
+					}
+				},
+			},
+		},
+	}
+	routes := map[string]Route{"kie": {AsyncProvider: provider, Token: "route-key", Models: map[string]bool{"gpt-image-2.5-flare": true}}}
+	config := AsyncConfig{Enabled: true, DataDir: filepath.Join(t.TempDir(), "tasks"), Workers: 1, MaxPending: 5, TaskTimeoutSeconds: 3600, RetentionHours: 24}
+	manager, err := openAsyncManager(config, routes, resultClient(), time.Millisecond)
+	require.NoError(t, err)
+	defer manager.Close()
+
+	_, apiErr := manager.create("kie", &AsyncRequest{JobID: "kie-dns-store", Model: "gpt-image-2.5-flare", Prompt: "猫", Size: "1:1", Resolution: "1k"})
+	require.Nil(t, apiErr)
+	require.NoError(t, manager.runOnce(context.Background()))
+
+	task, err := manager.get("kie", "kie-dns-store")
+	require.NoError(t, err)
+	assert.Equal(t, "failed", task.Status)
+	assert.True(t, task.Retryable)
+	assert.Empty(t, task.ProviderTaskID)
+	assert.Equal(t, "kie_submit_rejected", task.ErrorCode)
+	assert.Equal(t, 0, task.UpstreamStatus)
+	assert.Equal(t, "域名解析失败", task.UpstreamMessage)
 }

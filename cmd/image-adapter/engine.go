@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	_ "golang.org/x/image/webp"
 	"image"
@@ -16,6 +18,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"syscall"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -208,6 +211,53 @@ func boundedRequest(ctx context.Context, client *http.Client, method, target, ke
 		return resp.StatusCode, nil, fmt.Errorf("响应超过大小限制")
 	}
 	return resp.StatusCode, data, err
+}
+
+// requestNeverSent 判断网络错误是否明确发生在请求发出之前（DNS、建连、代理、证书校验）。
+func requestNeverSent(err error) bool {
+	if err == nil {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && (opErr.Op == "dial" || opErr.Op == "proxyconnect") {
+		return true
+	}
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return true
+	}
+	return false
+}
+
+// requestNeverSentReason 返回不含上游地址的固定中文原因，供下游记录与排障。
+func requestNeverSentReason(err error) string {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "域名解析失败"
+	}
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return "TLS 证书校验失败"
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		if opErr.Op == "proxyconnect" {
+			return "代理连接失败"
+		}
+		if opErr.Op == "dial" {
+			if errors.Is(opErr, syscall.ECONNREFUSED) {
+				return "连接被拒绝"
+			}
+			if opErr.Timeout() || errors.Is(opErr, context.DeadlineExceeded) {
+				return "连接超时"
+			}
+		}
+	}
+	return "连接失败"
 }
 
 func validResultURL(value string) bool {

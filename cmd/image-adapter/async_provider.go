@@ -363,6 +363,9 @@ func (p *APIMart) SubmitTask(ctx context.Context, r *AsyncRequest) (string, *Asy
 	raw, _ := common.Marshal(payload)
 	status, body, err := boundedRequest(ctx, p.Client, "POST", p.BaseURL+"/images/generations", p.Key, "application/json", raw, 1<<20)
 	if err != nil {
+		if requestNeverSent(err) {
+			return "", asyncUpstreamError(502, "apimart_submit_rejected", "上游连接失败，尚未提交", true, 0, requestNeverSentReason(err))
+		}
 		return "", submitUnknown()
 	}
 	taskID := gjson.GetBytes(body, "data.0.task_id")
@@ -466,6 +469,9 @@ func (p *Kie) SubmitTask(ctx context.Context, r *AsyncRequest) (string, *AsyncEr
 	raw, _ := common.Marshal(payload)
 	status, body, err := boundedRequest(ctx, p.Client, "POST", p.BaseURL+"/api/v1/jobs/createTask", p.Key, "application/json", raw, 1<<20)
 	if err != nil {
+		if requestNeverSent(err) {
+			return "", asyncUpstreamError(502, "kie_submit_rejected", "上游连接失败，尚未提交", true, 0, requestNeverSentReason(err))
+		}
 		return "", submitUnknown()
 	}
 	taskID := gjson.GetBytes(body, "data.taskId")
