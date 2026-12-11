@@ -545,13 +545,19 @@ func (m *AsyncManager) advance(ctx context.Context, task *asyncTask) error {
 		if request.OutputFormat != "" && request.OutputFormat != format {
 			return m.fail(task, "image_output_format_mismatch", false, false)
 		}
-		if expected, ok := apimartNativeSize(request.Size, request.Resolution); ok {
-			if _, isAPIMart := route.AsyncProvider.(*APIMart); isAPIMart && expected != fmt.Sprintf("%dx%d", config.Width, config.Height) {
+		_, isAPIMart := route.AsyncProvider.(*APIMart)
+		_, isKie := route.AsyncProvider.(*Kie)
+		if request.Model == "nano-banana-3" {
+			if (isAPIMart || isKie) && !kieNativeSizeMatches(request.Size, request.Resolution, config.Width, config.Height) {
 				return m.fail(task, "image_resolution_mismatch", false, false)
 			}
-		}
-		if _, isKie := route.AsyncProvider.(*Kie); isKie && !kieNativeSizeMatches(request.Size, request.Resolution, config.Width, config.Height) {
-			return m.fail(task, "image_resolution_mismatch", false, false)
+		} else {
+			if expected, ok := apimartNativeSize(request.Size, request.Resolution); ok && isAPIMart && expected != fmt.Sprintf("%dx%d", config.Width, config.Height) {
+				return m.fail(task, "image_resolution_mismatch", false, false)
+			}
+			if isKie && !kieNativeSizeMatches(request.Size, request.Resolution, config.Width, config.Height) {
+				return m.fail(task, "image_resolution_mismatch", false, false)
+			}
 		}
 		if _, local := route.AsyncProvider.(*Sub2API); local && !common.Sub2APIImageSizeMatches(request.Size, config.Width, config.Height) {
 			return m.fail(task, "image_resolution_mismatch", false, false)

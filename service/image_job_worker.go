@@ -371,7 +371,8 @@ func (s *ImageJobService) applyStatus(ctx context.Context, job *model.ImageJob, 
 		if provider != "kie" && provider != "apimart" && provider != "sub2api" && provider != "supergpt" && provider != model.ImageModelProvider {
 			return errors.New("图片原始提供方记录无效")
 		}
-		actual, format, err := ValidateImageJobResult(picture, r, provider)
+		version, _ := ch.ImageJobVersion()
+		actual, format, err := ValidateImageJobResult(picture, r, provider, version)
 		if err != nil {
 			return model.SettleImageJob(ctx, job.ID, false, imageJobSafeError(err.Error()), job.LeaseOwner)
 		}

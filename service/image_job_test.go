@@ -237,16 +237,16 @@ func TestImageJobFallbackRequiresExplicitNotAccepted(t *testing.T) {
 
 func TestImageJobResolutionValidationUsesNativeTableAndFullDecode(t *testing.T) {
 	r := model.ImageJobRequest{Size: "1:1", Resolution: "4k", Background: "opaque"}
-	actual, format, err := ValidateImageJobResult(imageJobPNG(t, 2880, 2880), r, "apimart")
+	actual, format, err := ValidateImageJobResult(imageJobPNG(t, 2880, 2880), r, "apimart", "")
 	require.NoError(t, err)
 	assert.Equal(t, "2880x2880", actual)
 	assert.Equal(t, "png", format)
-	_, _, err = ValidateImageJobResult(imageJobPNG(t, 2048, 2048), r, "apimart")
+	_, _, err = ValidateImageJobResult(imageJobPNG(t, 2048, 2048), r, "apimart", "")
 	assert.EqualError(t, err, "image_resolution_mismatch")
 	b := imageJobPNG(t, 1024, 1024)
-	_, _, err = ValidateImageJobResult(b[:40], model.ImageJobRequest{Size: "1:1", Resolution: "1k"}, "kie")
+	_, _, err = ValidateImageJobResult(b[:40], model.ImageJobRequest{Size: "1:1", Resolution: "1k"}, "kie", "")
 	assert.EqualError(t, err, "image_result_invalid")
-	actual, _, err = ValidateImageJobResult(imageJobPNG(t, 1254, 1254), model.ImageJobRequest{Size: "1:1", Resolution: "1k"}, "kie")
+	actual, _, err = ValidateImageJobResult(imageJobPNG(t, 1254, 1254), model.ImageJobRequest{Size: "1:1", Resolution: "1k"}, "kie", "")
 	require.NoError(t, err)
 	assert.Equal(t, "1254x1254", actual)
 }
@@ -289,7 +289,7 @@ func TestImageJobKieRejectsDownscaledOrWrongRatioWithoutAssumingExactPixels(t *t
 		width, height    int
 		valid            bool
 	}{{"1k", "1:1", 1024, 1024, true}, {"1k", "1:1", 1254, 1254, true}, {"1k", "1:1", 512, 512, false}, {"2k", "1:1", 1024, 1024, false}, {"2k", "1:1", 2048, 2048, true}, {"4k", "1:1", 2048, 2048, false}, {"4k", "1:1", 2880, 2880, true}, {"1k", "9:16", 1024, 1024, false}} {
-		_, _, err := ValidateImageJobResult(imageJobPNG(t, tc.width, tc.height), model.ImageJobRequest{Resolution: tc.resolution, Size: tc.size}, "kie")
+		_, _, err := ValidateImageJobResult(imageJobPNG(t, tc.width, tc.height), model.ImageJobRequest{Resolution: tc.resolution, Size: tc.size}, "kie", "")
 		if tc.valid {
 			assert.NoError(t, err)
 		} else {
@@ -370,7 +370,7 @@ func TestImageJobSub2APIResultRatioAndRejectionContract(t *testing.T) {
 		{"1:1", 1030, 1000, true}, {"1:1", 1031, 1000, false}, {"16:9", 1254, 1254, false},
 	} {
 		t.Run(fmt.Sprintf("%s-%dx%d", tc.ratio, tc.width, tc.height), func(t *testing.T) {
-			_, format, err := ValidateImageJobResult(imageJobPNG(t, tc.width, tc.height), model.ImageJobRequest{Size: tc.ratio, Resolution: "1k"}, "sub2api")
+			_, format, err := ValidateImageJobResult(imageJobPNG(t, tc.width, tc.height), model.ImageJobRequest{Size: tc.ratio, Resolution: "1k"}, "sub2api", "")
 			if tc.valid {
 				require.NoError(t, err)
 				assert.Equal(t, "png", format)
@@ -382,7 +382,7 @@ func TestImageJobSub2APIResultRatioAndRejectionContract(t *testing.T) {
 	assert.True(t, imageJobDefinitelyNotAccepted("sub2api_submit_rejected"))
 	assert.True(t, imageJobDefinitelyNotAccepted("sub2api_hourly_limit"))
 	assert.False(t, imageJobDefinitelyNotAccepted("image_submission_unknown"))
-	_, _, err := ValidateImageJobResult([]byte("invalid"), model.ImageJobRequest{Size: "auto", Resolution: "1k"}, "sub2api")
+	_, _, err := ValidateImageJobResult([]byte("invalid"), model.ImageJobRequest{Size: "auto", Resolution: "1k"}, "sub2api", "")
 	require.EqualError(t, err, "image_result_invalid")
 }
 
@@ -557,11 +557,11 @@ func TestChatImageJobUsesGPTImage26AndFallsBackFromAPIMartToSupergpt(t *testing.
 }
 
 func TestSupergptResultChecksRatioAndRejectsDownscale(t *testing.T) {
-	_, _, err := ValidateImageJobResult(imageJobPNG(t, 1672, 941), model.ImageJobRequest{Size: "16:9", Resolution: "1k"}, "supergpt")
+	_, _, err := ValidateImageJobResult(imageJobPNG(t, 1672, 941), model.ImageJobRequest{Size: "16:9", Resolution: "1k"}, "supergpt", "")
 	assert.NoError(t, err)
-	_, _, err = ValidateImageJobResult(imageJobPNG(t, 1024, 1024), model.ImageJobRequest{Size: "16:9", Resolution: "1k"}, "supergpt")
+	_, _, err = ValidateImageJobResult(imageJobPNG(t, 1024, 1024), model.ImageJobRequest{Size: "16:9", Resolution: "1k"}, "supergpt", "")
 	assert.Error(t, err)
-	_, _, err = ValidateImageJobResult(imageJobPNG(t, 1536, 864), model.ImageJobRequest{Size: "16:9", Resolution: "2k"}, "supergpt")
+	_, _, err = ValidateImageJobResult(imageJobPNG(t, 1536, 864), model.ImageJobRequest{Size: "16:9", Resolution: "2k"}, "supergpt", "")
 	assert.Error(t, err)
 }
 
@@ -677,4 +677,30 @@ func TestImageJobCapabilitiesNanoBanana3Union(t *testing.T) {
 		assert.True(t, supports["transparent"])
 		assert.Equal(t, model.ImageJobSizes, caps["sizes"])
 	})
+}
+
+func TestImageJobNanoBanana3ResultValidation(t *testing.T) {
+	png1k := imageJobPNG(t, 1344, 756)
+	req1k := model.ImageJobRequest{Size: "16:9", Resolution: "1k"}
+
+	actual, format, err := ValidateImageJobResult(png1k, req1k, "apimart", "nano-banana-3")
+	require.NoError(t, err)
+	assert.Equal(t, "1344x756", actual)
+	assert.Equal(t, "png", format)
+
+	_, _, err = ValidateImageJobResult(png1k, req1k, "apimart", "2.6")
+	assert.EqualError(t, err, "image_resolution_mismatch")
+
+	actual, _, err = ValidateImageJobResult(imageJobPNG(t, 2720, 1530), model.ImageJobRequest{Size: "16:9", Resolution: "2k"}, "apimart", "nano-banana-3")
+	require.NoError(t, err)
+	assert.Equal(t, "2720x1530", actual)
+
+	actual, _, err = ValidateImageJobResult(imageJobPNG(t, 4096, 4096), model.ImageJobRequest{Size: "1:1", Resolution: "4k"}, "apimart", "nano-banana-3")
+	require.NoError(t, err)
+	assert.Equal(t, "4096x4096", actual)
+
+	for _, provider := range []string{"apimart", "kie"} {
+		_, _, err = ValidateImageJobResult(imageJobPNG(t, 1000, 1000), req1k, provider, "nano-banana-3")
+		assert.EqualError(t, err, "image_resolution_mismatch", provider)
+	}
 }

@@ -1791,3 +1791,53 @@ func TestNanoBanana3ValidationAndProviderPayloads(t *testing.T) {
 		assert.False(t, gjson.GetBytes(payload, "mask_url").Exists())
 	})
 }
+
+func TestAsyncStoreAPIMartNanoBanana3UsesRatioAndFloorValidation(t *testing.T) {
+	run := func(t *testing.T, model string, width, height int) *asyncTask {
+		t.Helper()
+		picture := asyncPicture(t, width, height)
+		routes := map[string]Route{
+			"apimart": {
+				AsyncProvider: &APIMart{},
+				Token:         "key",
+				Models: map[string]bool{
+					"nano-banana-3":          true,
+					"gpt-image-2.6-sunburst": true,
+				},
+			},
+		}
+		client := &http.Client{Transport: testTransport(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(picture))}, nil
+		})}
+		manager, err := openAsyncManager(AsyncConfig{Enabled: true, DataDir: filepath.Join(t.TempDir(), "tasks"), Workers: 1, MaxPending: 1, TaskTimeoutSeconds: 3600, RetentionHours: 24}, routes, client, time.Millisecond)
+		require.NoError(t, err)
+		defer manager.Close()
+
+		req := &AsyncRequest{JobID: "apimart-size-test", Model: model, Prompt: "海边日落", Size: "16:9", Resolution: "1k"}
+		task, e := manager.create("apimart", req)
+		require.Nil(t, e)
+		task.Status = "downloading"
+		task.ProviderTaskID = "task_accepted"
+		task.ResultURLs = []byte(`["https://cdn.example/output.png"]`)
+		require.NoError(t, manager.save(task))
+		require.NoError(t, manager.runOnce(context.Background()))
+		got, err := manager.get("apimart", req.JobID)
+		require.NoError(t, err)
+		return got
+	}
+
+	nb3 := run(t, "nano-banana-3", 1344, 756)
+	assert.Equal(t, "succeeded", nb3.Status)
+	assert.Equal(t, "1344x756", nb3.ActualSize)
+	assert.Empty(t, nb3.ErrorCode)
+
+	gpt26 := run(t, "gpt-image-2.6-sunburst", 1344, 756)
+	assert.Equal(t, "failed", gpt26.Status)
+	assert.Equal(t, "image_resolution_mismatch", gpt26.ErrorCode)
+	assert.False(t, gpt26.Retryable)
+
+	nb3BadRatio := run(t, "nano-banana-3", 1000, 1000)
+	assert.Equal(t, "failed", nb3BadRatio.Status)
+	assert.Equal(t, "image_resolution_mismatch", nb3BadRatio.ErrorCode)
+	assert.False(t, nb3BadRatio.Retryable)
+}

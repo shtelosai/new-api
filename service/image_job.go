@@ -286,8 +286,8 @@ func ImageJobCapabilities(ctx context.Context, tokenID int) map[string]any {
 	return capabilities
 }
 
-// ValidateImageJobResult 必须完整解码图片；APIMart 原生档位按官方像素表精确核验。
-func ValidateImageJobResult(data []byte, r model.ImageJobRequest, provider string) (string, string, error) {
+// ValidateImageJobResult 必须完整解码图片；APIMart 原生档位按官方像素表精确核验，Nano Banana 3 按比例与档位下限核验。
+func ValidateImageJobResult(data []byte, r model.ImageJobRequest, provider, version string) (string, string, error) {
 	if len(data) == 0 || len(data) > 64<<20 {
 		return "", "", errors.New("image_result_invalid")
 	}
@@ -312,14 +312,14 @@ func ValidateImageJobResult(data []byte, r model.ImageJobRequest, provider strin
 		return "", "", errors.New("image_resolution_mismatch")
 	}
 	actual := fmt.Sprintf("%dx%d", cfg.Width, cfg.Height)
-	if provider == "apimart" {
+	if provider == "apimart" && version != "nano-banana-3" {
 		expected, ok := imageJobNativeSize(r.Size, r.Resolution)
 		if !ok || expected != actual {
 			return "", "", errors.New("image_resolution_mismatch")
 		}
 	}
-	// Kie 与 supergpt 都不保证固定像素：核比例并拒绝明显低于档位的结果。
-	if provider == "kie" || provider == "supergpt" {
+	// Nano Banana 3、Kie 与 supergpt 都不保证固定像素：核比例并拒绝明显低于档位的结果。
+	if version == "nano-banana-3" || provider == "kie" || provider == "supergpt" {
 		parts := strings.Split(r.Size, ":")
 		if len(parts) != 2 {
 			return "", "", errors.New("image_resolution_mismatch")
