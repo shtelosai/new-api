@@ -11,10 +11,9 @@ import (
 )
 
 type ChannelSettings struct {
-	TworkImageProvider             string   `json:"twork_image_provider,omitempty"`
-	TworkImageFamily               string   `json:"twork_image_family,omitempty"`
-	TworkImageVersion              string   `json:"twork_image_version,omitempty"`
-	TworkImagePreferredResolutions []string `json:"twork_image_preferred_resolutions,omitempty"`
+	TworkImageProvider string `json:"twork_image_provider,omitempty"`
+	TworkImageFamily   string `json:"twork_image_family,omitempty"`
+	TworkImageVersion  string `json:"twork_image_version,omitempty"`
 	// 已验收的图片档位，按 generation/edit 分开；缺省按 1K 能力兜底。
 	TworkImageResolutions map[string][]string `json:"twork_image_resolutions,omitempty"`
 

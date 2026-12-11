@@ -12,7 +12,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
-	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
 )
 
@@ -75,9 +74,6 @@ func (channel *Channel) TworkRuntime() (string, error) {
 			return "", err
 		}
 		if _, err := channel.ImageJobVersion(); err != nil {
-			return "", err
-		}
-		if _, err := channel.ImageJobPreferredResolutions(); err != nil {
 			return "", err
 		}
 		return "image_async", nil
@@ -219,13 +215,11 @@ func (channel *Channel) PreserveTworkSettings(existing *Channel) error {
 			incoming[field] = value
 		}
 	}
-	// 网关缓存开关与优先分辨率等非字符串标记只由 CMS / 运维写入，渠道表单不管它们：先丢掉表单里的值，再只按（锁内）库值补回。
-	// 控制器与事务各合并一次，若第一次补进的值在第二次之前被删，这样才不会把过期值写回。
-	for _, field := range []string{"twork_instructions_as_developer", "twork_image_preferred_resolutions"} {
-		delete(incoming, field)
-		if value, present := stored[field]; present {
-			incoming[field] = value
-		}
+	// 网关缓存开关只由 CMS / 运维写入，渠道表单不管它：先丢掉表单里的值，再只按（锁内）库值补回。
+	// 控制器与事务各合并一次，若第一次补进的 true 在第二次之前被删，这样才不会把过期的 true 写回。
+	delete(incoming, "twork_instructions_as_developer")
+	if value, present := stored["twork_instructions_as_developer"]; present {
+		incoming["twork_instructions_as_developer"] = value
 	}
 	if formManaged && formRuntime == "legacy" {
 		// 显式保留 legacy 标记，使事务内的二次合并保持幂等；OMP 专属的协议、适配、二级菜单与缓存开关一并清除。
@@ -365,63 +359,6 @@ func (channel *Channel) ImageJobVersion() (string, error) {
 		return "", errors.New("异步图片模型版本无效")
 	}
 	return version, nil
-}
-
-// ImageJobPreferredResolutions 返回对话生图渠道优先承接的分辨率列表；未配置时为空。
-func (channel *Channel) ImageJobPreferredResolutions() ([]string, error) {
-	if channel.Setting == nil {
-		return nil, errors.New("异步图片设置缺失")
-	}
-	data := []byte(*channel.Setting)
-	root := gjson.ParseBytes(data)
-	if !gjson.ValidBytes(data) || !root.IsObject() {
-		return nil, errors.New("异步图片设置无效")
-	}
-	var raw []byte
-	present := false
-	var fieldErr error
-	root.ForEach(func(key, candidate gjson.Result) bool {
-		if !strings.EqualFold(key.String(), "twork_image_preferred_resolutions") {
-			return true
-		}
-		if present || key.String() != "twork_image_preferred_resolutions" || key.Raw != `"twork_image_preferred_resolutions"` || !candidate.IsArray() {
-			fieldErr = errors.New("异步图片优先分辨率必须是唯一且规范的数组键")
-			return false
-		}
-		raw = []byte(candidate.Raw)
-		present = true
-		return true
-	})
-	if fieldErr != nil {
-		return nil, fieldErr
-	}
-	if !present {
-		return nil, nil
-	}
-	var rawItems []json.RawMessage
-	if err := common.Unmarshal(raw, &rawItems); err != nil {
-		return nil, errors.New("异步图片优先分辨率无效")
-	}
-	seen := make(map[string]struct{}, len(rawItems))
-	resolutions := make([]string, 0, len(rawItems))
-	for _, item := range rawItems {
-		if common.GetJsonType(item) != "string" {
-			return nil, errors.New("异步图片优先分辨率元素必须是字符串")
-		}
-		var res string
-		if err := common.Unmarshal(item, &res); err != nil {
-			return nil, errors.New("异步图片优先分辨率无效")
-		}
-		if res != "1k" && res != "2k" && res != "4k" {
-			return nil, errors.New("异步图片优先分辨率包含不支持的档位")
-		}
-		if _, dup := seen[res]; dup {
-			return nil, errors.New("异步图片优先分辨率不能重复")
-		}
-		seen[res] = struct{}{}
-		resolutions = append(resolutions, res)
-	}
-	return resolutions, nil
 }
 
 // ImageJobUpstreamModel 是提交给适配器的上游模型名。
