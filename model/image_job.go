@@ -338,6 +338,11 @@ func imageJobChannels(db *gorm.DB, tokenID int, r ImageJobRequest) ([]*Channel, 
 		if provider == "supergpt" && (r.Background == "transparent" || r.OutputCompression != nil || !stringsIn([]string{"", "png"}, r.OutputFormat) || !stringsIn([]string{"", "low", "medium", "high"}, r.Quality)) {
 			continue
 		}
+		if version == "nano-banana-3" {
+			if (provider != "kie" && provider != "apimart") || !ImageJobNanoBanana3Size(r.Size) || r.Quality != "" || r.OutputCompression != nil || r.MaskURL != "" || len(r.ImageURLs) > 14 || r.OutputFormat == "webp" {
+				continue
+			}
+		}
 		if provider == "kie" && version == "2.5" && (r.MaskURL != "" || r.Quality != "" || !stringsIn([]string{"", "png", "jpeg"}, r.OutputFormat) || r.OutputCompression != nil || !ImageJobKieSize(version, r.Size)) {
 			continue
 		}
@@ -350,12 +355,13 @@ func imageJobChannels(db *gorm.DB, tokenID int, r ImageJobRequest) ([]*Channel, 
 		}
 		valid = append(valid, ch)
 	}
-	// 先用 2.6，再按家族（Sunburst 优先）和渠道优先级排；2.5 渠道整体兜底。
+	// 先按版本名次（Nano Banana 3 → 2.6 → 2.5），再按家族（Sunburst 优先）、渠道优先级与 ID 排序。
+	versionRank := map[string]int{"nano-banana-3": 3, "2.6": 2, "2.5": 1}
 	sort.SliceStable(valid, func(i, j int) bool {
 		versionA, _ := valid[i].ImageJobVersion()
 		versionB, _ := valid[j].ImageJobVersion()
-		if versionA != versionB {
-			return versionA > versionB
+		if rankA, rankB := versionRank[versionA], versionRank[versionB]; rankA != rankB {
+			return rankA > rankB
 		}
 		_, familyA, _ := valid[i].ImageJobProvider()
 		_, familyB, _ := valid[j].ImageJobProvider()
@@ -527,6 +533,10 @@ func ImageJobKieSize(version, size string) bool {
 		return stringsIn(ImageJobSizes, size)
 	}
 	return stringsIn([]string{"1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16", "21:9"}, size)
+}
+
+func ImageJobNanoBanana3Size(size string) bool {
+	return stringsIn([]string{"1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16", "21:9"}, size)
 }
 
 // 直接读取现有分组策略；worker 恢复时也不得跳过已撤销的分组权限。

@@ -700,6 +700,10 @@ func TestKieNativeSizesAcceptVerifiedSamplesWithoutClosedAllowlist(t *testing.T)
 	assert.False(t, kieNativeSizeMatches("3:1", "4k", 3000, 1000))
 	assert.True(t, kieNativeSizeMatches("1:1", "2k", 2048, 2040))
 	assert.False(t, kieNativeSizeMatches("1:1", "2k", 2048, 2000))
+	// Nano Banana 3 实测尺寸。
+	assert.True(t, kieNativeSizeMatches("16:9", "1k", 1344, 756))
+	assert.True(t, kieNativeSizeMatches("16:9", "2k", 2720, 1530))
+	assert.True(t, kieNativeSizeMatches("1:1", "4k", 4096, 4096))
 }
 
 func TestAsyncInputsEnforceDecodedAndAggregateEncodedLimits(t *testing.T) {
@@ -1589,4 +1593,201 @@ func TestAsyncStoreKieSubmitDNSFailureMarksRetryableFailed(t *testing.T) {
 	assert.Equal(t, "kie_submit_rejected", task.ErrorCode)
 	assert.Equal(t, 0, task.UpstreamStatus)
 	assert.Equal(t, "域名解析失败", task.UpstreamMessage)
+}
+
+func TestNanoBanana3ValidationAndProviderPayloads(t *testing.T) {
+	refPicture := asyncPicture(t, 128, 128)
+	maskPicture := asyncPicture(t, 64, 64)
+	refDataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(refPicture)
+	maskDataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(maskPicture)
+
+	t.Run("validateAsyncRequest 接受 nano-banana-3 并拒绝未知模型", func(t *testing.T) {
+		for _, size := range []string{"", "auto", "1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16", "21:9"} {
+			req := &AsyncRequest{JobID: "nb3-ok", Model: "nano-banana-3", Prompt: "茶杯", Size: size, Resolution: "2k", OutputFormat: "png", Background: "opaque"}
+			assert.Nil(t, validateAsyncRequest(req), size)
+		}
+		unknown := &AsyncRequest{JobID: "nb3-unknown", Model: "nano-banana-4", Prompt: "茶杯", Size: "1:1", Resolution: "1k"}
+		err := validateAsyncRequest(unknown)
+		require.NotNil(t, err)
+		assert.Equal(t, "invalid_request_error", err.Code)
+		assert.False(t, err.Retryable)
+		assert.Contains(t, err.Message, "仅支持 GPT Image 2.5、2.6 与 Nano Banana 3")
+	})
+
+	t.Run("nb3 不支持的选项返回可重试 unsupported_image_options", func(t *testing.T) {
+		fifteenRefs := make([]string, 15)
+		for i := range fifteenRefs {
+			fifteenRefs[i] = "https://cdn.example/ref.png"
+		}
+		compression := 80
+		cases := []struct {
+			name string
+			req  AsyncRequest
+		}{
+			{name: "比例 2:1", req: AsyncRequest{JobID: "nb3-ratio", Model: "nano-banana-3", Prompt: "猫", Size: "2:1", Resolution: "1k"}},
+			{name: "比例 3:1", req: AsyncRequest{JobID: "nb3-ratio3", Model: "nano-banana-3", Prompt: "猫", Size: "3:1", Resolution: "1k"}},
+			{name: "quality", req: AsyncRequest{JobID: "nb3-q", Model: "nano-banana-3", Prompt: "猫", Size: "1:1", Resolution: "1k", Quality: "high"}},
+			{name: "output_compression", req: AsyncRequest{JobID: "nb3-c", Model: "nano-banana-3", Prompt: "猫", Size: "1:1", Resolution: "1k", OutputFormat: "jpeg", OutputCompression: &compression}},
+			{name: "mask_url", req: AsyncRequest{JobID: "nb3-m", Model: "nano-banana-3", Prompt: "猫", Size: "1:1", Resolution: "1k", ImageURLs: []string{refDataURL}, MaskURL: maskDataURL}},
+			{name: "webp", req: AsyncRequest{JobID: "nb3-w", Model: "nano-banana-3", Prompt: "猫", Size: "1:1", Resolution: "1k", OutputFormat: "webp"}},
+			{name: "15 张参考图", req: AsyncRequest{JobID: "nb3-refs", Model: "nano-banana-3", Prompt: "猫", Size: "1:1", Resolution: "1k", ImageURLs: fifteenRefs}},
+		}
+		kie := &Kie{}
+		apimart := &APIMart{}
+		for _, tc := range cases {
+			for _, check := range []struct {
+				label string
+				fn    func(*AsyncRequest) *AsyncError
+			}{
+				{"common", validateAsyncRequest},
+				{"kie", kie.ValidateTask},
+				{"apimart", apimart.ValidateTask},
+			} {
+				r := tc.req
+				e := check.fn(&r)
+				require.NotNil(t, e, "%s/%s", tc.name, check.label)
+				assert.Equal(t, 400, e.Status, "%s/%s", tc.name, check.label)
+				assert.Equal(t, "unsupported_image_options", e.Code, "%s/%s", tc.name, check.label)
+				assert.True(t, e.Retryable, "%s/%s", tc.name, check.label)
+			}
+		}
+		// 14 张参考图合法。
+		ok14 := &AsyncRequest{JobID: "nb3-14", Model: "nano-banana-3", Prompt: "猫", Size: "1:1", Resolution: "1k", ImageURLs: fifteenRefs[:14]}
+		assert.Nil(t, validateAsyncRequest(ok14))
+		// apimartImageSize 对 nb3 仅接受 auto 及 10 个比例。
+		_, err := apimartImageSize("nano-banana-3", "5:4")
+		assert.NoError(t, err)
+		_, err = apimartImageSize("nano-banana-3", "auto")
+		assert.NoError(t, err)
+		_, err = apimartImageSize("nano-banana-3", "2:1")
+		assert.Error(t, err)
+		_, err = apimartImageSize("nano-banana-3", "2048x1152")
+		assert.Error(t, err)
+	})
+
+	t.Run("Kie nb3 请求体字段、image_input 与中文保原话后缀", func(t *testing.T) {
+		var payloads [][]byte
+		var uploads atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/file-stream-upload":
+				uploads.Add(1)
+				_, _ = io.WriteString(w, `{"success":true,"code":200,"data":{"downloadUrl":"https://files.example/nb3-ref.png"}}`)
+			case "/api/v1/jobs/createTask":
+				b, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				payloads = append(payloads, b)
+				_, _ = io.WriteString(w, `{"code":200,"data":{"taskId":"kie_nb3_task"}}`)
+			default:
+				t.Errorf("意外请求 %s", r.URL.Path)
+				w.WriteHeader(404)
+			}
+		}))
+		defer upstream.Close()
+
+		provider := &Kie{BaseURL: upstream.URL, UploadBaseURL: upstream.URL, Key: "kie-key", Client: upstream.Client()}
+
+		t2i := &AsyncRequest{
+			JobID:        "nb3-kie-t2i",
+			Model:        "nano-banana-3",
+			Prompt:       "海报标题写着：春日茶会",
+			Size:         "16:9",
+			Resolution:   "2k",
+			Background:   "opaque",
+			OutputFormat: "png",
+		}
+		id, e := provider.SubmitTask(context.Background(), t2i)
+		require.Nil(t, e)
+		assert.Equal(t, "kie_nb3_task", id)
+
+		i2i := &AsyncRequest{
+			JobID:        "nb3-kie-i2i",
+			Model:        "nano-banana-3",
+			Prompt:       "把文字改成：夏日冰茶",
+			Size:         "4:5",
+			Resolution:   "4k",
+			OutputFormat: "jpeg",
+			ImageURLs:    []string{refDataURL},
+		}
+		id, e = provider.SubmitTask(context.Background(), i2i)
+		require.Nil(t, e)
+		assert.Equal(t, "kie_nb3_task", id)
+
+		require.Len(t, payloads, 2)
+		assert.Equal(t, int32(1), uploads.Load())
+
+		wantSuffix := "图中出现的所有文字必须与提示词原文一致，保持原有语言和文字（中文用简体汉字），不要翻译。"
+		assert.Equal(t, "nano-banana-3", gjson.GetBytes(payloads[0], "model").String())
+		assert.Equal(t, "海报标题写着：春日茶会\n\n"+wantSuffix, gjson.GetBytes(payloads[0], "input.prompt").String())
+		assert.Equal(t, "16:9", gjson.GetBytes(payloads[0], "input.aspect_ratio").String())
+		assert.Equal(t, "2K", gjson.GetBytes(payloads[0], "input.resolution").String())
+		assert.Equal(t, "opaque", gjson.GetBytes(payloads[0], "input.background").String())
+		assert.Equal(t, "png", gjson.GetBytes(payloads[0], "input.output_format").String())
+		assert.False(t, gjson.GetBytes(payloads[0], "input.image_input").Exists())
+		assert.False(t, gjson.GetBytes(payloads[0], "input.input_urls").Exists())
+		assert.False(t, gjson.GetBytes(payloads[0], "input.quality").Exists())
+		assert.False(t, gjson.GetBytes(payloads[0], "input.output_compression").Exists())
+		assert.False(t, gjson.GetBytes(payloads[0], "input.mask_url").Exists())
+
+		assert.Equal(t, "nano-banana-3", gjson.GetBytes(payloads[1], "model").String())
+		assert.Equal(t, "把文字改成：夏日冰茶\n\n"+wantSuffix, gjson.GetBytes(payloads[1], "input.prompt").String())
+		assert.Equal(t, "4:5", gjson.GetBytes(payloads[1], "input.aspect_ratio").String())
+		assert.Equal(t, "4K", gjson.GetBytes(payloads[1], "input.resolution").String())
+		assert.Equal(t, "jpeg", gjson.GetBytes(payloads[1], "input.output_format").String())
+		assert.Equal(t, "https://files.example/nb3-ref.png", gjson.GetBytes(payloads[1], "input.image_input.0").String())
+		assert.False(t, gjson.GetBytes(payloads[1], "input.input_urls").Exists())
+		assert.False(t, gjson.GetBytes(payloads[1], "input.quality").Exists())
+		assert.False(t, gjson.GetBytes(payloads[1], "input.output_compression").Exists())
+		assert.False(t, gjson.GetBytes(payloads[1], "input.mask_url").Exists())
+	})
+
+	t.Run("APIMart nb3 请求体映射 gemini-nano-banana-3 且不追加提示词", func(t *testing.T) {
+		var payload []byte
+		var uploads atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/uploads/images":
+				uploads.Add(1)
+				_, _ = io.WriteString(w, `{"url":"https://files.example/apimart-nb3.png"}`)
+			case "/images/generations":
+				b, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				payload = b
+				_, _ = io.WriteString(w, `{"data":[{"task_id":"task_apimart_nb3"}]}`)
+			default:
+				t.Errorf("意外请求 %s", r.URL.Path)
+				w.WriteHeader(404)
+			}
+		}))
+		defer upstream.Close()
+
+		provider := &APIMart{BaseURL: upstream.URL, Key: "apimart-key", Client: upstream.Client()}
+		req := &AsyncRequest{
+			JobID:        "nb3-apimart",
+			Model:        "nano-banana-3",
+			Prompt:       "海报标题写着：春日茶会",
+			Size:         "16:9",
+			Resolution:   "4k",
+			Background:   "opaque",
+			OutputFormat: "png",
+			ImageURLs:    []string{refDataURL},
+		}
+		id, e := provider.SubmitTask(context.Background(), req)
+		require.Nil(t, e)
+		assert.Equal(t, "task_apimart_nb3", id)
+		assert.Equal(t, int32(1), uploads.Load())
+		require.NotEmpty(t, payload)
+
+		assert.Equal(t, "gemini-nano-banana-3", gjson.GetBytes(payload, "model").String())
+		assert.Equal(t, "海报标题写着：春日茶会", gjson.GetBytes(payload, "prompt").String())
+		assert.Equal(t, "16:9", gjson.GetBytes(payload, "size").String())
+		assert.Equal(t, "4k", gjson.GetBytes(payload, "resolution").String())
+		assert.Equal(t, int64(1), gjson.GetBytes(payload, "n").Int())
+		assert.Equal(t, "opaque", gjson.GetBytes(payload, "background").String())
+		assert.Equal(t, "png", gjson.GetBytes(payload, "output_format").String())
+		assert.Equal(t, "https://files.example/apimart-nb3.png", gjson.GetBytes(payload, "image_urls.0").String())
+		assert.False(t, gjson.GetBytes(payload, "quality").Exists())
+		assert.False(t, gjson.GetBytes(payload, "output_compression").Exists())
+		assert.False(t, gjson.GetBytes(payload, "mask_url").Exists())
+	})
 }

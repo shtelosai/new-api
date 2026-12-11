@@ -120,6 +120,9 @@ type AsyncProvider interface {
 var asyncIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 var providerIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,160}$`)
 var asyncRatios = map[string]bool{"auto": true, "1:1": true, "3:2": true, "2:3": true, "4:3": true, "3:4": true, "5:4": true, "4:5": true, "16:9": true, "9:16": true, "2:1": true, "1:2": true, "21:9": true, "9:21": true, "3:1": true, "1:3": true, "27:16": true, "16:27": true, "9:8": true, "8:9": true}
+var nanoBanana3Ratios = map[string]bool{"auto": true, "1:1": true, "3:2": true, "2:3": true, "4:3": true, "3:4": true, "5:4": true, "4:5": true, "16:9": true, "9:16": true, "21:9": true}
+
+const kieNanoBanana3PromptSuffix = "图中出现的所有文字必须与提示词原文一致，保持原有语言和文字（中文用简体汉字），不要翻译。"
 
 type kieSpec struct {
 	ratios map[string]bool
@@ -153,13 +156,19 @@ func kieModelSpec(model string) (kieSpec, string, bool) {
 }
 
 func validateAsyncRequest(r *AsyncRequest) *AsyncError {
-	// 具体路由能用哪些模型由配置里的 models 决定，这里只限定 GPT Image 2.5/2.6 两个家族。
+	// 具体路由能用哪些模型由配置里的 models 决定，这里限定对话生图异步支持的模型。
 	switch r.Model {
-	case "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst":
+	case "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "nano-banana-3":
 	default:
-		return asyncError(400, "invalid_request_error", "异步接口仅支持 GPT Image 2.5 与 2.6", false)
+		return asyncError(400, "invalid_request_error", "异步接口仅支持 GPT Image 2.5、2.6 与 Nano Banana 3", false)
 	}
-	return validateAsyncFields(r)
+	if err := validateAsyncFields(r); err != nil {
+		return err
+	}
+	if r.Model == "nano-banana-3" && (!nanoBanana3Ratios[r.Size] || r.Quality != "" || r.OutputCompression != nil || r.MaskURL != "" || r.OutputFormat == "webp" || len(r.ImageURLs) > 14) {
+		return asyncError(400, "unsupported_image_options", "Nano Banana 3 不支持指定的比例、格式、压缩、质量、蒙版或超过 14 张参考图", true)
+	}
+	return nil
 }
 
 func validateAsyncFields(r *AsyncRequest) *AsyncError {
@@ -323,7 +332,7 @@ func (p *APIMart) ValidateTask(r *AsyncRequest) *AsyncError {
 	if err := validateAsyncRequest(r); err != nil {
 		return err
 	}
-	if _, err := apimartImageSize(r.Size); err != nil {
+	if _, err := apimartImageSize(r.Model, r.Size); err != nil {
 		return asyncError(400, "unsupported_image_options", "本渠道不支持此比例", true)
 	}
 	return nil
@@ -333,15 +342,21 @@ func (p *APIMart) SubmitTask(ctx context.Context, r *AsyncRequest) (string, *Asy
 	if err := p.ValidateTask(r); err != nil {
 		return "", err
 	}
-	payload := map[string]any{"model": r.Model, "prompt": r.Prompt, "size": r.Size, "resolution": r.Resolution, "n": 1}
+	upstreamModel := r.Model
+	if upstreamModel == "nano-banana-3" {
+		upstreamModel = "gemini-nano-banana-3"
+	}
+	payload := map[string]any{"model": upstreamModel, "prompt": r.Prompt, "size": r.Size, "resolution": r.Resolution, "n": 1}
 	if r.OutputFormat != "" {
 		payload["output_format"] = r.OutputFormat
 	}
-	if r.OutputCompression != nil {
-		payload["output_compression"] = *r.OutputCompression
-	}
-	if r.Quality != "" {
-		payload["quality"] = r.Quality
+	if r.Model != "nano-banana-3" {
+		if r.OutputCompression != nil {
+			payload["output_compression"] = *r.OutputCompression
+		}
+		if r.Quality != "" {
+			payload["quality"] = r.Quality
+		}
 	}
 	if r.Background != "" {
 		payload["background"] = r.Background
@@ -357,7 +372,7 @@ func (p *APIMart) SubmitTask(ctx context.Context, r *AsyncRequest) (string, *Asy
 	if len(urls) > 0 {
 		payload["image_urls"] = urls
 	}
-	if r.MaskURL != "" {
+	if r.Model != "nano-banana-3" && r.MaskURL != "" {
 		payload["mask_url"] = r.MaskURL
 	}
 	raw, _ := common.Marshal(payload)
@@ -406,6 +421,9 @@ func (p *Kie) ValidateTask(r *AsyncRequest) *AsyncError {
 	if err := validateAsyncRequest(r); err != nil {
 		return err
 	}
+	if r.Model == "nano-banana-3" {
+		return nil
+	}
 	spec, _, ok := kieModelSpec(r.Model)
 	if !ok || !spec.ratios[r.Size] {
 		return asyncError(400, "unsupported_image_options", "本渠道不支持指定比例、格式、压缩、质量或蒙版参数", true)
@@ -419,17 +437,33 @@ func (p *Kie) SubmitTask(ctx context.Context, r *AsyncRequest) (string, *AsyncEr
 	if err := p.ValidateTask(r); err != nil {
 		return "", err
 	}
-	spec, family, _ := kieModelSpec(r.Model)
-	task := "text-to-image"
-	if len(r.ImageURLs) > 0 {
-		task = "image-to-image"
+	isNB3 := r.Model == "nano-banana-3"
+	var model string
+	var spec kieSpec
+	if isNB3 {
+		model = "nano-banana-3"
+	} else {
+		var family string
+		spec, family, _ = kieModelSpec(r.Model)
+		task := "text-to-image"
+		if len(r.ImageURLs) > 0 {
+			task = "image-to-image"
+		}
+		model = spec.model(family, task)
 	}
-	model := spec.model(family, task)
-	input := map[string]any{"prompt": r.Prompt, "aspect_ratio": r.Size, "resolution": strings.ToUpper(r.Resolution)}
+	prompt := r.Prompt
+	if isNB3 {
+		prompt += "\n\n" + kieNanoBanana3PromptSuffix
+	}
+	input := map[string]any{"prompt": prompt, "aspect_ratio": r.Size, "resolution": strings.ToUpper(r.Resolution)}
 	if r.Background != "" {
 		input["background"] = r.Background
 	}
-	if spec.native {
+	if isNB3 {
+		if r.OutputFormat != "" {
+			input["output_format"] = r.OutputFormat
+		}
+	} else if spec.native {
 		if r.Quality != "" {
 			input["quality"] = r.Quality
 		}
@@ -453,13 +487,17 @@ func (p *Kie) SubmitTask(ctx context.Context, r *AsyncRequest) (string, *AsyncEr
 			}
 			urls = append(urls, value)
 		}
-		input["input_urls"] = urls
-		if spec.native && r.MaskURL != "" {
-			maskURL, e := uploadAsyncInput(ctx, p.Client, base+"/api/file-stream-upload", p.Key, r.MaskURL, true)
-			if e != nil {
-				return "", e
+		if isNB3 {
+			input["image_input"] = urls
+		} else {
+			input["input_urls"] = urls
+			if spec.native && r.MaskURL != "" {
+				maskURL, e := uploadAsyncInput(ctx, p.Client, base+"/api/file-stream-upload", p.Key, r.MaskURL, true)
+				if e != nil {
+					return "", e
+				}
+				input["mask_url"] = maskURL
 			}
-			input["mask_url"] = maskURL
 		}
 	}
 	payload := map[string]any{"model": model, "input": input}

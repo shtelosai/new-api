@@ -675,9 +675,15 @@ func TestImageJobPrefersGPTImage26ThenSunburstThenPriority(t *testing.T) {
 }
 
 func TestImageJobVersionRejectsUnknownValues(t *testing.T) {
-	for _, setting := range []string{`{"twork_runtime":"image_async","twork_image_provider":"apimart","twork_image_family":"flare","twork_image_version":"2.7"}`, `{"twork_runtime":"image_async","twork_image_provider":"apimart","twork_image_family":"flare","twork_image_version":2.6}`} {
+	for _, setting := range []string{
+		`{"twork_runtime":"image_async","twork_image_provider":"apimart","twork_image_family":"flare","twork_image_version":"2.7"}`,
+		`{"twork_runtime":"image_async","twork_image_provider":"apimart","twork_image_family":"flare","twork_image_version":"nano-banana-4"}`,
+		`{"twork_runtime":"image_async","twork_image_provider":"apimart","twork_image_family":"flare","twork_image_version":2.6}`,
+	} {
 		channel := Channel{Setting: common.GetPointer(setting)}
-		_, err := channel.TworkRuntime()
+		_, err := channel.ImageJobVersion()
+		assert.Error(t, err, setting)
+		_, err = channel.TworkRuntime()
 		assert.Error(t, err, setting)
 	}
 }
@@ -736,4 +742,92 @@ func TestImageJobKie26FilteringAndOrdering(t *testing.T) {
 	assert.Equal(t, []int{301, 302}, ids(full))
 	assert.True(t, ImageJobKieSize("2.6", "5:4"))
 	assert.False(t, ImageJobKieSize("2.5", "5:4"))
+}
+
+func TestImageJobNanoBanana3OrderingFilteringAndUpstreamModel(t *testing.T) {
+	token, _ := imageJobFixture(t)
+	require.NoError(t, DB.Exec("DELETE FROM channels").Error)
+	require.NoError(t, DB.Exec("DELETE FROM abilities").Error)
+	require.NoError(t, DB.Exec("DELETE FROM token_model_channels").Error)
+	for _, c := range []struct {
+		id       int
+		provider string
+		family   string
+		version  string
+		priority int64
+	}{
+		{501, "kie", "sunburst", "nano-banana-3", 600},
+		{502, "apimart", "sunburst", "nano-banana-3", 550},
+		{503, "apimart", "sunburst", "2.6", 500},
+		{504, "kie", "sunburst", "2.6", 450},
+		{505, "apimart", "flare", "2.6", 300},
+		{506, "kie", "sunburst", "2.5", 200},
+		{507, "supergpt", "sunburst", "nano-banana-3", 900},
+	} {
+		name := "twork-image-" + c.family + "-async"
+		setting := `{"twork_runtime":"image_async","twork_image_provider":"` + c.provider + `","twork_image_family":"` + c.family + `","twork_image_version":"` + c.version + `"}`
+		channel := Channel{
+			Id:       c.id,
+			Status:   common.ChannelStatusEnabled,
+			Models:   name,
+			Group:    "default",
+			Key:      "test",
+			BaseURL:  common.GetPointer("http://127.0.0.1:8320/" + c.provider),
+			Priority: common.GetPointer(c.priority),
+			Setting:  common.GetPointer(setting),
+		}
+		runtime, err := channel.TworkRuntime()
+		require.NoError(t, err)
+		require.Equal(t, "image_async", runtime)
+		require.NoError(t, DB.Create(&channel).Error)
+		require.NoError(t, DB.Create(&Ability{Group: "default", Model: name, ChannelId: c.id, Enabled: true}).Error)
+		require.NoError(t, DB.Create(&TokenModelChannel{TokenId: token.Id, ModelId: name, ChannelId: c.id}).Error)
+	}
+	ids := func(r ImageJobRequest) []int {
+		channels, err := ImageJobChannels(context.Background(), token.Id, r)
+		require.NoError(t, err)
+		out := make([]int, 0, len(channels))
+		for _, ch := range channels {
+			out = append(out, ch.Id)
+		}
+		return out
+	}
+
+	// 1k/2k/4k 普通请求：nb3 kie → nb3 apimart → 2.6 apimart sun → 2.6 kie sun → 2.6 apimart flare → 2.5 kie sun；
+	// nb3 配 supergpt(507) 视为无效渠道被跳过。
+	for _, res := range []string{"1k", "2k", "4k"} {
+		assert.Equal(t, []int{501, 502, 503, 504, 505, 506}, ids(ImageJobRequest{Resolution: res, Size: "1:1"}), res)
+	}
+
+	// nb3 不支持的选项（quality / mask / webp / size 2:1 / compression / 15 张参考图）跳过两个 nb3 渠道，其余顺序不变。
+	fifteenRefs := make([]string, 15)
+	for i := range fifteenRefs {
+		fifteenRefs[i] = "https://example.test/ref.png"
+	}
+	for _, tc := range []struct {
+		name string
+		req  ImageJobRequest
+		want []int
+	}{
+		{name: "quality", req: ImageJobRequest{Resolution: "1k", Size: "1:1", Quality: "high"}, want: []int{503, 504, 505}},
+		{name: "mask", req: ImageJobRequest{Resolution: "2k", Size: "1:1", ImageURLs: []string{"https://example.test/ref.png"}, MaskURL: "https://example.test/mask.png"}, want: []int{503, 504, 505}},
+		{name: "webp", req: ImageJobRequest{Resolution: "2k", Size: "1:1", OutputFormat: "webp"}, want: []int{503, 504, 505}},
+		{name: "compression", req: ImageJobRequest{Resolution: "2k", Size: "1:1", OutputFormat: "jpeg", OutputCompression: common.GetPointer(80)}, want: []int{503, 504, 505}},
+		{name: "size_2_1", req: ImageJobRequest{Resolution: "4k", Size: "2:1"}, want: []int{503, 504, 505}},
+		{name: "15_refs", req: ImageJobRequest{Resolution: "1k", Size: "1:1", ImageURLs: fifteenRefs}, want: []int{503, 504, 505, 506}},
+	} {
+		got := ids(tc.req)
+		assert.NotContains(t, got, 501, tc.name)
+		assert.NotContains(t, got, 502, tc.name)
+		assert.NotContains(t, got, 507, tc.name)
+		assert.Equal(t, tc.want, got, tc.name)
+	}
+
+	// 14 张参考图仍在 nb3 支持范围内。
+	assert.Equal(t, []int{501, 502, 503, 504, 505, 506}, ids(ImageJobRequest{Resolution: "1k", Size: "1:1", ImageURLs: fifteenRefs[:14]}))
+
+	// ImageJobUpstreamModel 对 nb3 返回 "nano-banana-3"，不拼家族。
+	nb3Ch := Channel{Setting: common.GetPointer(`{"twork_runtime":"image_async","twork_image_provider":"kie","twork_image_family":"sunburst","twork_image_version":"nano-banana-3"}`)}
+	assert.Equal(t, "nano-banana-3", nb3Ch.ImageJobUpstreamModel("sunburst"))
+	assert.Equal(t, "nano-banana-3", nb3Ch.ImageJobUpstreamModel("flare"))
 }

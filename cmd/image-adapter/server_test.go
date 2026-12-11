@@ -176,7 +176,7 @@ func TestResultDownloadBlocksPrivateAddresses(t *testing.T) {
 
 func TestAPIMartSizePreservesRatioUnderPixelBudget(t *testing.T) {
 	for _, tt := range []struct{ input, want string }{{"3840x3840", "2880x2880"}, {"3840x3072", "3216x2576"}, {"3840x2160", "3840x2160"}, {"2048x1152", "2048x1152"}, {"1824x1024", "1824x1024"}} {
-		actual, err := apimartImageSize(tt.input)
+		actual, err := apimartImageSize("", tt.input)
 		require.NoError(t, err)
 		assert.Equal(t, tt.want, actual)
 	}

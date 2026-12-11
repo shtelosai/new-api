@@ -255,6 +255,12 @@ func ImageJobCapabilities(ctx context.Context, tokenID int) map[string]any {
 			provider, _, _ := ch.ImageJobProvider()
 			version, _ := ch.ImageJobVersion()
 			for _, size := range model.ImageJobSizes {
+				if version == "nano-banana-3" {
+					if model.ImageJobNanoBanana3Size(size) {
+						sizeSet[size] = true
+					}
+					continue
+				}
 				if (provider != "kie" || model.ImageJobKieSize(version, size)) && (provider != "sub2api" || common.Sub2APIImageRatio(size)) {
 					sizeSet[size] = true
 				}
@@ -262,7 +268,7 @@ func ImageJobCapabilities(ctx context.Context, tokenID int) map[string]any {
 			if provider != "sub2api" {
 				edit = true
 			}
-			if provider == "apimart" || (provider == "kie" && version == "2.6") {
+			if version != "nano-banana-3" && (provider == "apimart" || (provider == "kie" && version == "2.6")) {
 				mask = true
 			}
 		}

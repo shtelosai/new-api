@@ -609,3 +609,72 @@ func TestImageJobCapabilitiesKieVersionSupport(t *testing.T) {
 		})
 	}
 }
+
+func TestImageJobCapabilitiesNanoBanana3Union(t *testing.T) {
+	seed := func(t *testing.T, tokenID int, channels []model.Channel) {
+		t.Helper()
+		for _, table := range []any{&model.TokenModelChannel{}, &model.Ability{}, &model.Channel{}} {
+			require.NoError(t, model.DB.Where("1 = 1").Delete(table).Error)
+		}
+		for _, ch := range channels {
+			require.NoError(t, model.DB.Create(&ch).Error)
+			require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: ch.Models, ChannelId: ch.Id, Enabled: true}).Error)
+			require.NoError(t, model.DB.Create(&model.TokenModelChannel{TokenId: tokenID, ModelId: ch.Models, ChannelId: ch.Id}).Error)
+		}
+	}
+
+	const modelName = "twork-image-sunburst-async"
+	nb3Kie := model.Channel{
+		Id: 51, Status: common.ChannelStatusEnabled, Key: "k", BaseURL: common.GetPointer("http://adapter.example/kie"),
+		Group: "default", Models: modelName,
+		Setting: common.GetPointer(`{"twork_runtime":"image_async","twork_image_provider":"kie","twork_image_family":"sunburst","twork_image_version":"nano-banana-3"}`),
+	}
+	nb3APIMart := model.Channel{
+		Id: 52, Status: common.ChannelStatusEnabled, Key: "k", BaseURL: common.GetPointer("http://adapter.example/apimart"),
+		Group: "default", Models: modelName,
+		Setting: common.GetPointer(`{"twork_runtime":"image_async","twork_image_provider":"apimart","twork_image_family":"sunburst","twork_image_version":"nano-banana-3"}`),
+	}
+	gpt26APIMart := model.Channel{
+		Id: 53, Status: common.ChannelStatusEnabled, Key: "k", BaseURL: common.GetPointer("http://adapter.example/apimart"),
+		Group: "default", Models: modelName,
+		Setting: common.GetPointer(`{"twork_runtime":"image_async","twork_image_provider":"apimart","twork_image_family":"sunburst","twork_image_version":"2.6"}`),
+	}
+
+	t.Run("仅 Nano Banana 3 渠道不上报蒙版与非 nb3 比例", func(t *testing.T) {
+		for _, ch := range []model.Channel{nb3Kie, nb3APIMart} {
+			s, token, _ := imageJobServiceFixture(t, nil)
+			currentImageJobService.Store(s)
+			t.Cleanup(func() { currentImageJobService.Store(nil) })
+			seed(t, token.Id, []model.Channel{ch})
+
+			caps := ImageJobCapabilities(context.Background(), token.Id)
+			assert.Equal(t, true, caps["async"])
+			assert.Equal(t, []string{"1k", "2k", "4k"}, caps["resolutions"])
+			supports := caps["supports"].(map[string]bool)
+			assert.True(t, supports["edit"])
+			assert.False(t, supports["mask"])
+			sizes := caps["sizes"].([]string)
+			assert.Contains(t, sizes, "5:4")
+			assert.Contains(t, sizes, "4:5")
+			assert.NotContains(t, sizes, "2:1")
+			assert.NotContains(t, sizes, "1:2")
+			assert.NotContains(t, sizes, "9:21")
+		}
+	})
+
+	t.Run("Nano Banana 3 与 GPT 2.6 共存按并集上报", func(t *testing.T) {
+		s, token, _ := imageJobServiceFixture(t, nil)
+		currentImageJobService.Store(s)
+		t.Cleanup(func() { currentImageJobService.Store(nil) })
+		seed(t, token.Id, []model.Channel{nb3Kie, nb3APIMart, gpt26APIMart})
+
+		caps := ImageJobCapabilities(context.Background(), token.Id)
+		assert.Equal(t, true, caps["async"])
+		assert.Equal(t, []string{"1k", "2k", "4k"}, caps["resolutions"])
+		supports := caps["supports"].(map[string]bool)
+		assert.True(t, supports["edit"])
+		assert.True(t, supports["mask"])
+		assert.True(t, supports["transparent"])
+		assert.Equal(t, model.ImageJobSizes, caps["sizes"])
+	})
+}

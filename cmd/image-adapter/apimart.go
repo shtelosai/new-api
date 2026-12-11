@@ -40,7 +40,7 @@ func (p *APIMart) Submit(ctx context.Context, request *ImageRequest) (string, *A
 	if request.ResponseFormat != "" && request.ResponseFormat != "b64_json" {
 		return "", invalid("仅支持 b64_json 图片结果")
 	}
-	size, err := apimartImageSize(request.Size)
+	size, err := apimartImageSize(request.Model, request.Size)
 	if err != nil {
 		return "", invalid(err.Error())
 	}
@@ -188,9 +188,15 @@ func (p *APIMart) upload(ctx context.Context, file *multipart.FileHeader) (strin
 	return value, nil
 }
 
-func apimartImageSize(size string) (string, error) {
+func apimartImageSize(model, size string) (string, error) {
 	if size == "" || size == "auto" {
 		return "auto", nil
+	}
+	if model == "nano-banana-3" {
+		if nanoBanana3Ratios[size] {
+			return size, nil
+		}
+		return "", fmt.Errorf("APIMart Nano Banana 3 图片比例无效")
 	}
 	if strings.Contains(size, ":") {
 		for _, ratio := range []string{"1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16", "2:1", "1:2", "21:9", "9:21", "3:1", "1:3"} {

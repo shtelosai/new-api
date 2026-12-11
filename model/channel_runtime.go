@@ -343,7 +343,7 @@ func (channel *Channel) ImageJobProvider() (string, string, error) {
 	return provider, family, nil
 }
 
-// ImageJobVersion 返回对话生图渠道的 GPT Image 版本；未配置时沿用 2.5。
+// ImageJobVersion 返回对话生图渠道的模型版本；未配置时沿用 2.5。
 func (channel *Channel) ImageJobVersion() (string, error) {
 	if channel.Setting == nil {
 		return "", errors.New("异步图片设置缺失")
@@ -355,7 +355,7 @@ func (channel *Channel) ImageJobVersion() (string, error) {
 	if !present {
 		return "2.5", nil
 	}
-	if version != "2.5" && version != "2.6" {
+	if version != "2.5" && version != "2.6" && version != "nano-banana-3" {
 		return "", errors.New("异步图片模型版本无效")
 	}
 	return version, nil
@@ -366,6 +366,9 @@ func (channel *Channel) ImageJobUpstreamModel(family string) string {
 	version, err := channel.ImageJobVersion()
 	if err != nil {
 		version = "2.5"
+	}
+	if version == "nano-banana-3" {
+		return "nano-banana-3"
 	}
 	return "gpt-image-" + version + "-" + family
 }
