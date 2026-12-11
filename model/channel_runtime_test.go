@@ -116,3 +116,53 @@ func TestExplicitRuntimeAuthorizationRejectsDisabledCompactModel(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, ch)
 }
+
+func TestPreserveTworkSettingsKeepsImageVersionAndPreferredResolutions(t *testing.T) {
+	existing := &Channel{
+		Type:    1,
+		Setting: common.GetPointer(`{"twork_runtime":"image_async","twork_image_provider":"kie","twork_image_family":"sunburst","twork_image_version":"2.6","twork_image_preferred_resolutions":["4k"]}`),
+	}
+
+	// 表单提交不含 CMS 生图字段时，必须完整保留原有版本与优先分辨率数组。
+	incoming := &Channel{
+		Type:    1,
+		Setting: common.GetPointer(`{"proxy":"http://127.0.0.1:8080"}`),
+	}
+	require.NoError(t, incoming.PreserveTworkSettings(existing))
+	var saved map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(*incoming.Setting, &saved))
+	assert.Equal(t, "http://127.0.0.1:8080", saved["proxy"])
+	assert.Equal(t, "2.6", saved["twork_image_version"])
+	assert.Equal(t, []any{"4k"}, saved["twork_image_preferred_resolutions"])
+	version, err := incoming.ImageJobVersion()
+	require.NoError(t, err)
+	assert.Equal(t, "2.6", version)
+	preferred, err := incoming.ImageJobPreferredResolutions()
+	require.NoError(t, err)
+	assert.Equal(t, []string{"4k"}, preferred)
+
+	// 表单尝试篡改这两个字段时，仍以库内原值为准。
+	overwrite := &Channel{
+		Type:    1,
+		Setting: common.GetPointer(`{"twork_image_version":"2.5","twork_image_preferred_resolutions":["1k"]}`),
+	}
+	require.NoError(t, overwrite.PreserveTworkSettings(existing))
+	version, err = overwrite.ImageJobVersion()
+	require.NoError(t, err)
+	assert.Equal(t, "2.6", version)
+	preferred, err = overwrite.ImageJobPreferredResolutions()
+	require.NoError(t, err)
+	assert.Equal(t, []string{"4k"}, preferred)
+
+	// 二次（锁内）合并时若库里已删掉优先分辨率，不把第一次补进来的过期数组写回。
+	clearedExisting := &Channel{
+		Type:    1,
+		Setting: common.GetPointer(`{"twork_runtime":"image_async","twork_image_provider":"kie","twork_image_family":"sunburst","twork_image_version":"2.6"}`),
+	}
+	require.NoError(t, incoming.PreserveTworkSettings(clearedExisting))
+	saved = map[string]any{}
+	require.NoError(t, common.UnmarshalJsonStr(*incoming.Setting, &saved))
+	_, present := saved["twork_image_preferred_resolutions"]
+	assert.False(t, present)
+	assert.Equal(t, "2.6", saved["twork_image_version"])
+}

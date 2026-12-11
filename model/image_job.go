@@ -350,12 +350,19 @@ func imageJobChannels(db *gorm.DB, tokenID int, r ImageJobRequest) ([]*Channel, 
 		}
 		valid = append(valid, ch)
 	}
-	// 先用 2.6，再按家族（Sunburst 优先）和渠道优先级排；2.5 渠道整体兜底。
+	// 先用 2.6，再按优先分辨率匹配、家族（Sunburst 优先）和渠道优先级排；2.5 渠道整体兜底。
 	sort.SliceStable(valid, func(i, j int) bool {
 		versionA, _ := valid[i].ImageJobVersion()
 		versionB, _ := valid[j].ImageJobVersion()
 		if versionA != versionB {
 			return versionA > versionB
+		}
+		prefA, _ := valid[i].ImageJobPreferredResolutions()
+		prefB, _ := valid[j].ImageJobPreferredResolutions()
+		matchA := stringsIn(prefA, r.Resolution)
+		matchB := stringsIn(prefB, r.Resolution)
+		if matchA != matchB {
+			return matchA
 		}
 		_, familyA, _ := valid[i].ImageJobProvider()
 		_, familyB, _ := valid[j].ImageJobProvider()
