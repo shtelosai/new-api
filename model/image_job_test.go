@@ -799,7 +799,7 @@ func TestImageJobNanoBanana3OrderingFilteringAndUpstreamModel(t *testing.T) {
 		assert.Equal(t, []int{501, 502, 503, 504, 505, 506}, ids(ImageJobRequest{Resolution: res, Size: "1:1"}), res)
 	}
 
-	// nb3 不支持的选项（quality / mask / webp / size 2:1 / compression / 15 张参考图）跳过两个 nb3 渠道，其余顺序不变。
+	// nb3 不支持的选项（mask / webp / size 2:1 / compression / 15 张参考图）跳过两个 nb3 渠道，其余顺序不变。
 	fifteenRefs := make([]string, 15)
 	for i := range fifteenRefs {
 		fifteenRefs[i] = "https://example.test/ref.png"
@@ -809,7 +809,6 @@ func TestImageJobNanoBanana3OrderingFilteringAndUpstreamModel(t *testing.T) {
 		req  ImageJobRequest
 		want []int
 	}{
-		{name: "quality", req: ImageJobRequest{Resolution: "1k", Size: "1:1", Quality: "high"}, want: []int{503, 504, 505}},
 		{name: "mask", req: ImageJobRequest{Resolution: "2k", Size: "1:1", ImageURLs: []string{"https://example.test/ref.png"}, MaskURL: "https://example.test/mask.png"}, want: []int{503, 504, 505}},
 		{name: "webp", req: ImageJobRequest{Resolution: "2k", Size: "1:1", OutputFormat: "webp"}, want: []int{503, 504, 505}},
 		{name: "compression", req: ImageJobRequest{Resolution: "2k", Size: "1:1", OutputFormat: "jpeg", OutputCompression: common.GetPointer(80)}, want: []int{503, 504, 505}},
@@ -821,6 +820,11 @@ func TestImageJobNanoBanana3OrderingFilteringAndUpstreamModel(t *testing.T) {
 		assert.NotContains(t, got, 502, tc.name)
 		assert.NotContains(t, got, 507, tc.name)
 		assert.Equal(t, tc.want, got, tc.name)
+	}
+
+	// 带 quality 的请求忽略 quality 仍走 nb3，并排在 2.6 前。
+	for _, quality := range []string{"low", "medium", "high", "xhigh", "max"} {
+		assert.Equal(t, []int{501, 502, 503, 504, 505}, ids(ImageJobRequest{Resolution: "4k", Size: "1:1", Quality: quality}), quality)
 	}
 
 	// 14 张参考图仍在 nb3 支持范围内。

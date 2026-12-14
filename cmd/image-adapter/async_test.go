@@ -1626,7 +1626,6 @@ func TestNanoBanana3ValidationAndProviderPayloads(t *testing.T) {
 		}{
 			{name: "比例 2:1", req: AsyncRequest{JobID: "nb3-ratio", Model: "nano-banana-3", Prompt: "猫", Size: "2:1", Resolution: "1k"}},
 			{name: "比例 3:1", req: AsyncRequest{JobID: "nb3-ratio3", Model: "nano-banana-3", Prompt: "猫", Size: "3:1", Resolution: "1k"}},
-			{name: "quality", req: AsyncRequest{JobID: "nb3-q", Model: "nano-banana-3", Prompt: "猫", Size: "1:1", Resolution: "1k", Quality: "high"}},
 			{name: "output_compression", req: AsyncRequest{JobID: "nb3-c", Model: "nano-banana-3", Prompt: "猫", Size: "1:1", Resolution: "1k", OutputFormat: "jpeg", OutputCompression: &compression}},
 			{name: "mask_url", req: AsyncRequest{JobID: "nb3-m", Model: "nano-banana-3", Prompt: "猫", Size: "1:1", Resolution: "1k", ImageURLs: []string{refDataURL}, MaskURL: maskDataURL}},
 			{name: "webp", req: AsyncRequest{JobID: "nb3-w", Model: "nano-banana-3", Prompt: "猫", Size: "1:1", Resolution: "1k", OutputFormat: "webp"}},
@@ -1789,6 +1788,71 @@ func TestNanoBanana3ValidationAndProviderPayloads(t *testing.T) {
 		assert.False(t, gjson.GetBytes(payload, "quality").Exists())
 		assert.False(t, gjson.GetBytes(payload, "output_compression").Exists())
 		assert.False(t, gjson.GetBytes(payload, "mask_url").Exists())
+	})
+
+	t.Run("nb3 接受合法 quality 且不发给 APIMart 与 Kie 上游，非法 quality 仍拒绝", func(t *testing.T) {
+		kie := &Kie{}
+		apimart := &APIMart{}
+		for _, q := range []string{"auto", "low", "medium", "high", "xhigh", "max"} {
+			req := AsyncRequest{JobID: "nb3-q-" + q, Model: "nano-banana-3", Prompt: "猫", Size: "1:1", Resolution: "4k", Quality: q}
+			assert.Nil(t, validateAsyncRequest(&req), q)
+			assert.Nil(t, kie.ValidateTask(&req), q)
+			assert.Nil(t, apimart.ValidateTask(&req), q)
+		}
+		bad := &AsyncRequest{JobID: "nb3-q-bad", Model: "nano-banana-3", Prompt: "猫", Size: "1:1", Resolution: "4k", Quality: "ultra"}
+		badErr := validateAsyncRequest(bad)
+		require.NotNil(t, badErr)
+		assert.Equal(t, 400, badErr.Status)
+		assert.Equal(t, "invalid_request_error", badErr.Code)
+		assert.False(t, badErr.Retryable)
+
+		var apimartPayload, kiePayload []byte
+		apimartUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.Equal(t, "/images/generations", r.URL.Path)
+			b, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			apimartPayload = b
+			_, _ = io.WriteString(w, `{"data":[{"task_id":"task_apimart_nb3_q"}]}`)
+		}))
+		defer apimartUpstream.Close()
+
+		kieUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.Equal(t, "/api/v1/jobs/createTask", r.URL.Path)
+			b, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			kiePayload = b
+			_, _ = io.WriteString(w, `{"code":200,"data":{"taskId":"kie_nb3_q_task"}}`)
+		}))
+		defer kieUpstream.Close()
+
+		apimartProvider := &APIMart{BaseURL: apimartUpstream.URL, Key: "apimart-key", Client: apimartUpstream.Client()}
+		id, e := apimartProvider.SubmitTask(context.Background(), &AsyncRequest{
+			JobID:      "nb3-apimart-q",
+			Model:      "nano-banana-3",
+			Prompt:     "茶杯",
+			Size:       "16:9",
+			Resolution: "4k",
+			Quality:    "high",
+		})
+		require.Nil(t, e)
+		assert.Equal(t, "task_apimart_nb3_q", id)
+		require.NotEmpty(t, apimartPayload)
+		assert.False(t, gjson.GetBytes(apimartPayload, "quality").Exists())
+
+		kieProvider := &Kie{BaseURL: kieUpstream.URL, UploadBaseURL: kieUpstream.URL, Key: "kie-key", Client: kieUpstream.Client()}
+		id, e = kieProvider.SubmitTask(context.Background(), &AsyncRequest{
+			JobID:      "nb3-kie-q",
+			Model:      "nano-banana-3",
+			Prompt:     "茶杯",
+			Size:       "16:9",
+			Resolution: "4k",
+			Quality:    "max",
+		})
+		require.Nil(t, e)
+		assert.Equal(t, "kie_nb3_q_task", id)
+		require.NotEmpty(t, kiePayload)
+		assert.False(t, gjson.GetBytes(kiePayload, "quality").Exists())
+		assert.False(t, gjson.GetBytes(kiePayload, "input.quality").Exists())
 	})
 }
 

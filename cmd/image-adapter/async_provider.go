@@ -165,8 +165,8 @@ func validateAsyncRequest(r *AsyncRequest) *AsyncError {
 	if err := validateAsyncFields(r); err != nil {
 		return err
 	}
-	if r.Model == "nano-banana-3" && (!nanoBanana3Ratios[r.Size] || r.Quality != "" || r.OutputCompression != nil || r.MaskURL != "" || r.OutputFormat == "webp" || len(r.ImageURLs) > 14) {
-		return asyncError(400, "unsupported_image_options", "Nano Banana 3 不支持指定的比例、格式、压缩、质量、蒙版或超过 14 张参考图", true)
+	if r.Model == "nano-banana-3" && (!nanoBanana3Ratios[r.Size] || r.OutputCompression != nil || r.MaskURL != "" || r.OutputFormat == "webp" || len(r.ImageURLs) > 14) {
+		return asyncError(400, "unsupported_image_options", "Nano Banana 3 不支持指定的比例、格式、压缩、蒙版或超过 14 张参考图", true)
 	}
 	return nil
 }

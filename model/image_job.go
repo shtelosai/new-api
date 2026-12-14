@@ -339,7 +339,7 @@ func imageJobChannels(db *gorm.DB, tokenID int, r ImageJobRequest) ([]*Channel, 
 			continue
 		}
 		if version == "nano-banana-3" {
-			if (provider != "kie" && provider != "apimart") || !ImageJobNanoBanana3Size(r.Size) || r.Quality != "" || r.OutputCompression != nil || r.MaskURL != "" || len(r.ImageURLs) > 14 || r.OutputFormat == "webp" {
+			if (provider != "kie" && provider != "apimart") || !ImageJobNanoBanana3Size(r.Size) || r.OutputCompression != nil || r.MaskURL != "" || len(r.ImageURLs) > 14 || r.OutputFormat == "webp" {
 				continue
 			}
 		}
