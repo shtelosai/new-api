@@ -514,13 +514,22 @@ func ClaimImageJob(ctx context.Context, owner string, now, seconds int64) (*Imag
 	return nil, nil
 }
 func UpdateImageJobLease(ctx context.Context, job *ImageJob, fields map[string]any) error {
-	fields["updated_at"] = time.Now().Unix()
-	res := DB.WithContext(ctx).Model(&ImageJob{}).Where("id = ? AND lease_owner = ? AND lease_until > ? AND status NOT IN ?", job.ID, job.LeaseOwner, time.Now().Unix(), []string{"succeeded", "failed", "canceled", "expired"}).Updates(fields)
-	if res.Error != nil {
-		return res.Error
-	}
-	if res.RowsAffected != 1 {
-		return ErrImageJobLease
+	// MySQL 未启用 clientFoundRows 时同值 UPDATE 的 RowsAffected 为 0，不能靠改动行数判断租约；
+	// 在事务内先锁行核对租约再按主键更新，同时确保读写分离下读走主库。
+	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		now := time.Now().Unix()
+		var current ImageJob
+		if err := lockForUpdate(tx).Where("id = ? AND lease_owner = ? AND lease_until > ? AND status NOT IN ?", job.ID, job.LeaseOwner, now, []string{"succeeded", "failed", "canceled", "expired"}).First(&current).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrImageJobLease
+			}
+			return err
+		}
+		fields["updated_at"] = now
+		return tx.Model(&ImageJob{}).Where("id = ?", current.ID).Updates(fields).Error
+	})
+	if err != nil {
+		return err
 	}
 	if status, ok := fields["status"].(string); ok {
 		job.Status = status
