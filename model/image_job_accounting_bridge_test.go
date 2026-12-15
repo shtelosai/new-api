@@ -613,4 +613,5 @@ func TestImageJobAccountingMySQLTransactions(t *testing.T) {
 	t.Run("concurrent_settlement", TestImageJobConcurrentSettlementKeepsBalancesExact)
 	t.Run("manual_refund_boundary", TestImageJobManualRefundOnlyTakesUnfinishedTasksOlderThanADay)
 	t.Run("concurrent_refunds", TestImageJobConcurrentRefundsSettleEachTaskOnce)
+	t.Run("update_lease_unchanged", TestImageJobUpdateLeaseAllowsUnchangedValuesAndEnforcesLease)
 }

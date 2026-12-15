@@ -835,3 +835,67 @@ func TestImageJobNanoBanana3OrderingFilteringAndUpstreamModel(t *testing.T) {
 	assert.Equal(t, "nano-banana-3", nb3Ch.ImageJobUpstreamModel("sunburst"))
 	assert.Equal(t, "nano-banana-3", nb3Ch.ImageJobUpstreamModel("flare"))
 }
+
+// 复现生产 downloading 重试路径：认领后同秒内以相同字段续写租约，在未启用 clientFoundRows 的 MySQL 下
+// 不能因未改动任何列被误判为租约失效；同时仍须拒绝错 owner、过期租约与终态任务。
+func TestImageJobUpdateLeaseAllowsUnchangedValuesAndEnforcesLease(t *testing.T) {
+	a, _ := imageJobFixture(t)
+	ctx := context.Background()
+	job, _, err := CreateImageJob(ctx, a.Id, ImageJobRequest{ClientRequestID: "downloading-unchanged", ClientSessionID: "s", Prompt: "杯子"})
+	require.NoError(t, err)
+	require.NoError(t, DB.Model(&ImageJob{}).Where("id = ?", job.ID).Updates(map[string]any{
+		"status":           "downloading",
+		"provider_task_id": "provider-task-1",
+		"lease_owner":      "",
+		"lease_until":      0,
+		"next_poll_at":     0,
+	}).Error)
+
+	// 等到当前秒前 200ms，确保认领写入的 updated_at 与随后的同值更新稳定落在同一秒内。
+	if ns := time.Now().Nanosecond(); ns > int(200*time.Millisecond) {
+		time.Sleep(time.Second - time.Duration(ns) + 10*time.Millisecond)
+	}
+
+	claimed, err := ClaimImageJob(ctx, "worker-downloading", time.Now().Unix(), 180)
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	require.Equal(t, job.ID, claimed.ID)
+	require.Equal(t, "downloading", claimed.Status)
+	require.Equal(t, "provider-task-1", claimed.ProviderTaskID)
+
+	// 与 worker applyStatus 相同顺序：认领后写回相同的 status 与 provider_task_id。
+	require.NoError(t, UpdateImageJobLease(ctx, claimed, map[string]any{"status": "downloading", "provider_task_id": "provider-task-1"}))
+	assert.Equal(t, "downloading", claimed.Status)
+	// 持有同一租约时再次同值续写也必须成功。
+	require.NoError(t, UpdateImageJobLease(ctx, claimed, map[string]any{"status": "downloading", "provider_task_id": "provider-task-1"}))
+
+	// 正常变更字段并回写 job.Status。
+	require.NoError(t, UpdateImageJobLease(ctx, claimed, map[string]any{"status": "settling"}))
+	assert.Equal(t, "settling", claimed.Status)
+	var current ImageJob
+	require.NoError(t, DB.First(&current, "id = ?", claimed.ID).Error)
+	assert.Equal(t, "settling", current.Status)
+
+	// 反例 1：租约 owner 不一致。
+	wrongOwner := *claimed
+	wrongOwner.LeaseOwner = "other-worker"
+	assert.ErrorIs(t, UpdateImageJobLease(ctx, &wrongOwner, map[string]any{"status": "running"}), ErrImageJobLease)
+	assert.Equal(t, "settling", wrongOwner.Status)
+
+	// 反例 2：租约已过期（lease_until <= now）。
+	require.NoError(t, DB.Model(&ImageJob{}).Where("id = ?", claimed.ID).Update("lease_until", time.Now().Unix()-1).Error)
+	assert.ErrorIs(t, UpdateImageJobLease(ctx, claimed, map[string]any{"status": "running"}), ErrImageJobLease)
+	assert.Equal(t, "settling", claimed.Status)
+
+	// 反例 3：任务已终态时即便租约字段有效也不允许更新。
+	for _, terminal := range []string{"succeeded", "failed", "canceled", "expired"} {
+		require.NoError(t, DB.Model(&ImageJob{}).Where("id = ?", claimed.ID).Updates(map[string]any{
+			"status":      terminal,
+			"lease_owner": claimed.LeaseOwner,
+			"lease_until": time.Now().Unix() + 180,
+		}).Error)
+		assert.ErrorIs(t, UpdateImageJobLease(ctx, claimed, map[string]any{"status": "running"}), ErrImageJobLease, terminal)
+	}
+	require.NoError(t, DB.First(&current, "id = ?", claimed.ID).Error)
+	assert.Equal(t, "expired", current.Status)
+}
