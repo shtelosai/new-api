@@ -155,7 +155,7 @@ func recordChannelSoftCooldownForRelay(c *gin.Context, relayFormat types.RelayFo
 	if !softFailureCooldownEnabledForRelay(c, relayFormat) {
 		return 0
 	}
-	if relayInfo == nil || relayInfo.IsChannelTest || relayRequestContextDone(c) || !service.IsChannelSideFailure(newAPIError) {
+	if relayInfo == nil || relayInfo.IsChannelTest || relayRequestContextDone(c) || (!service.IsChannelSideFailure(newAPIError) && !service.IsUpstreamRequestRejection(newAPIError)) {
 		return 0
 	}
 
@@ -571,10 +571,11 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	if openaiErr == nil {
 		return false
 	}
-	// 可切换请求：只要是渠道的问题就换下一个渠道，不受状态码名单、会话粘性规则或单条错误的跳过标记限制；
-	// 用户自己的问题（积分、权限、请求不合法、上下文超长、内容审核）换渠道也一样，明确不换。
+	// 可切换请求：只要是渠道的问题或上游只拒绝单条请求/单段对话（如 derouter 403、阿里云内容安全误拦）就换下一个渠道，
+	// 不受状态码名单、会话粘性规则或单条错误的跳过标记限制；
+	// 用户自己的问题（积分、权限、请求不合法、上下文超长、一般内容审核）换渠道也一样，明确不换。
 	if service.ChannelFailoverEligible(c) {
-		return service.IsChannelSideFailure(openaiErr) && retryTimes > 0
+		return (service.IsChannelSideFailure(openaiErr) || service.IsUpstreamRequestRejection(openaiErr)) && retryTimes > 0
 	}
 	if service.ShouldSkipRetryAfterChannelAffinityFailure(c) && !(service.TworkResponsesFailoverEnabled(c) && service.IsRelaySoftFailure(c, openaiErr)) {
 		return false
