@@ -458,3 +458,177 @@ func TestDistributeUpstreamRequestRejectionFailsOverWithoutCoolingChannel(t *tes
 	_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
 	assert.False(t, cooling)
 }
+
+func configureOpenAIChatAffinityForRelayTest(t *testing.T) {
+	t.Helper()
+	setting := operation_setting.GetChannelAffinitySetting()
+	originalSetting := *setting
+	setting.Enabled = true
+	setting.SwitchOnSuccess = true
+	setting.KeepOnChannelDisabled = false
+	setting.DefaultTTLSeconds = 3600
+	setting.Rules = []operation_setting.ChannelAffinityRule{
+		{
+			Name:              "openai chat relay integration",
+			ModelRegex:        []string{"^summarization-.*$"},
+			PathRegex:         []string{"^/v1/chat/completions$"},
+			KeySources:        []operation_setting.ChannelAffinityKeySource{{Type: "gjson", Path: "user"}},
+			IncludeUsingGroup: true,
+			IncludeRuleName:   true,
+		},
+	}
+	t.Cleanup(func() { *setting = originalSetting })
+}
+
+func seedOpenAIChatAffinityForRelayTest(t *testing.T, modelName string, affinityKey string, channelID int) {
+	t.Helper()
+	body := fmt.Sprintf(`{"model":"%s","user":"%s"}`, modelName, affinityKey)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	_, found := service.GetPreferredChannelByAffinity(c, modelName, "default")
+	require.False(t, found)
+	service.RecordChannelAffinity(c, channelID)
+	t.Cleanup(func() { service.ClearCurrentChannelAffinityCache(c) })
+}
+
+func assertOpenAIChatAffinityChannelForRelayTest(t *testing.T, modelName string, affinityKey string, channelID int) {
+	t.Helper()
+	body := fmt.Sprintf(`{"model":"%s","user":"%s"}`, modelName, affinityKey)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	actualChannelID, found := service.GetPreferredChannelByAffinity(c, modelName, "default")
+	assert.True(t, found)
+	assert.Equal(t, channelID, actualChannelID)
+}
+
+func runOpenAIChatRelayThroughDistribute(
+	t *testing.T,
+	modelName string,
+	affinityKey string,
+	replyForHost func(string) upstreamReply,
+) (*httptest.ResponseRecorder, []string, map[string]interface{}) {
+	t.Helper()
+	if service.GetHttpClient() == nil {
+		service.InitHttpClient()
+	}
+	httpClient := service.GetHttpClient()
+	require.NotNil(t, httpClient)
+	originalTransport := httpClient.Transport
+	requestedHosts := make([]string, 0, 2)
+	httpClient.Transport = relayRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		requestedHosts = append(requestedHosts, req.URL.Host)
+		reply := replyForHost(req.URL.Host)
+		return &http.Response{
+			StatusCode: reply.status,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(reply.body)),
+			Request:    req,
+		}, nil
+	})
+	t.Cleanup(func() { httpClient.Transport = originalTransport })
+
+	adminInfo := map[string]interface{}{}
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{AcceptUnsetRatioModel: true})
+	})
+	router.Use(middleware.Distribute())
+	router.POST("/v1/chat/completions", func(c *gin.Context) {
+		Relay(c, types.RelayFormatOpenAI)
+		service.AppendChannelSoftCooldownAdminInfo(c, adminInfo)
+	})
+	body := fmt.Sprintf(
+		`{"model":"%s","user":"%s","messages":[{"role":"user","content":"please summarize this synthetic test text"}]}`,
+		modelName,
+		affinityKey,
+	)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	return w, requestedHosts, adminInfo
+}
+
+func TestDistributeAliyunDataInspectionFailsOverWithoutCoolingOrDisablingChannel(t *testing.T) {
+	modelName := uniqueRelaySoftCooldownModelName("summarization-aliyun-inspection")
+	affinityKey := "aliyun-inspection-failover"
+	channels := setupRelaySoftCooldownChannels(t, modelName, 2, 3, 5)
+	useOpenAIChannels(t, channels, true)
+	withAutoDisable(t)
+	origRanges := operation_setting.AutomaticDisableStatusCodeRanges
+	operation_setting.AutomaticDisableStatusCodeRanges = []operation_setting.StatusCodeRange{{Start: 400, End: 400}}
+	t.Cleanup(func() { operation_setting.AutomaticDisableStatusCodeRanges = origRanges })
+	configureOpenAIChatAffinityForRelayTest(t)
+	seedOpenAIChatAffinityForRelayTest(t, modelName, affinityKey, channels[0].Id)
+
+	aliyunInspectionBody := `{"error":{"code":"data_inspection_failed","message":"Input text data may contain inappropriate content.","param":null,"type":"data_inspection_failed"},"request_id":"test"}`
+
+	w, requestedHosts, adminInfo := runOpenAIChatRelayThroughDistribute(t, modelName, affinityKey, func(host string) upstreamReply {
+		if host == "channel-9700.test" {
+			return upstreamReply{status: http.StatusBadRequest, body: aliyunInspectionBody}
+		}
+		return upstreamReply{status: http.StatusOK, body: chatOKBody}
+	})
+
+	require.Eventually(t, func() bool {
+		return gopool.WorkerCount() == 0
+	}, 3*time.Second, 10*time.Millisecond)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), "备用渠道成功")
+	assert.Equal(t, []string{"channel-9700.test", "channel-9701.test"}, requestedHosts)
+	// 原渠道不冷却、渠道模型没被禁用，会话粘性先清除并改粘到第二条渠道。
+	_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
+	assert.False(t, cooling)
+	softCooldown, ok := adminInfo["soft_cooldown"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, false, softCooldown["applied"])
+	assert.Equal(t, true, softCooldown["affinity_cleared"])
+	var disabledCount int64
+	require.NoError(t, model.DB.Model(&model.ChannelModelDisabled{}).Where("channel_id = ? AND model = ?", channels[0].Id, modelName).Count(&disabledCount).Error)
+	assert.Zero(t, disabledCount)
+	var ability model.Ability
+	require.NoError(t, model.DB.Where("channel_id = ? AND model = ?", channels[0].Id, modelName).First(&ability).Error)
+	assert.True(t, ability.Enabled)
+	assertOpenAIChatAffinityChannelForRelayTest(t, modelName, affinityKey, channels[1].Id)
+}
+
+func TestDistributeAliyunDataInspectionAllChannelsRejectedPreservesOriginalError(t *testing.T) {
+	modelName := uniqueRelaySoftCooldownModelName("summarization-aliyun-all-rejected")
+	affinityKey := "aliyun-inspection-all-rejected"
+	channels := setupRelaySoftCooldownChannels(t, modelName, 2, 3, 5)
+	useOpenAIChannels(t, channels, true)
+	withAutoDisable(t)
+	configureOpenAIChatAffinityForRelayTest(t)
+
+	aliyunInspectionBody := `{"error":{"code":"data_inspection_failed","message":"Input text data may contain inappropriate content.","param":null,"type":"data_inspection_failed"},"request_id":"test"}`
+
+	w, requestedHosts, _ := runOpenAIChatRelayThroughDistribute(t, modelName, affinityKey, func(string) upstreamReply {
+		return upstreamReply{status: http.StatusBadRequest, body: aliyunInspectionBody}
+	})
+
+	require.Eventually(t, func() bool {
+		return gopool.WorkerCount() == 0
+	}, 3*time.Second, 10*time.Millisecond)
+
+	assert.Equal(t, []string{"channel-9700.test", "channel-9701.test"}, requestedHosts)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "data_inspection_failed")
+	assert.Contains(t, w.Body.String(), "Input text data may contain inappropriate content.")
+	assert.NotContains(t, w.Body.String(), string(types.ErrorCodeUpstreamUnavailable))
+	assert.NotContains(t, w.Body.String(), service.UpstreamUnavailableMessage)
+	for _, ch := range channels {
+		_, cooling := service.GetChannelSoftCooldown(nil, ch.Id, modelName)
+		assert.False(t, cooling)
+		var disabledCount int64
+		require.NoError(t, model.DB.Model(&model.ChannelModelDisabled{}).Where("channel_id = ? AND model = ?", ch.Id, modelName).Count(&disabledCount).Error)
+		assert.Zero(t, disabledCount)
+	}
+}

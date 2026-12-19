@@ -492,6 +492,11 @@ func TestRecordChannelSoftCooldownForRelayHonorsRoutingBoundaries(t *testing.T) 
 		{name: "upstream rejected only this request", relayFormat: types.RelayFormatClaude, info: &relaycommon.RelayInfo{}, err: types.WithOpenAIError(types.OpenAIError{
 			Message: "Blocked (your API key is valid; no need to log in again): This request is identical to one the upstream model refused within the last 7 days.",
 			Type:    "permission_error"}, http.StatusForbidden), enabled: true},
+		// 阿里云内容安全误拦：换渠道并清会话粘性，但不冷却渠道。
+		{name: "aliyun data inspection failed", relayFormat: types.RelayFormatOpenAI, info: &relaycommon.RelayInfo{}, err: types.WithOpenAIError(types.OpenAIError{
+			Message: "Input text data may contain inappropriate content.",
+			Type:    "data_inspection_failed",
+			Code:    "data_inspection_failed"}, http.StatusBadRequest), enabled: true},
 	}
 
 	for i, tt := range tests {
@@ -517,6 +522,107 @@ func TestRecordChannelSoftCooldownForRelayHonorsRoutingBoundaries(t *testing.T) 
 				require.Equal(t, wantClass, entry.ErrorClass)
 				require.Equal(t, tt.err.StatusCode, entry.StatusCode)
 			}
+		})
+	}
+}
+
+func TestShouldRetryAliyunDataInspectionOnFailoverEligibleRequest(t *testing.T) {
+	healthSetting := operation_setting.GetChannelHealthSetting()
+	originalSetting := *healthSetting
+	healthSetting.SoftFailureCooldownEnabled = true
+	t.Cleanup(func() { *healthSetting = originalSetting })
+
+	aliyunErr := types.WithOpenAIError(types.OpenAIError{
+		Message: "Input text data may contain inappropriate content.",
+		Type:    "data_inspection_failed",
+		Code:    "data_inspection_failed",
+	}, http.StatusBadRequest)
+
+	tests := []struct {
+		name       string
+		pinned     bool
+		retryTimes int
+		err        *types.NewAPIError
+		want       bool
+	}{
+		{
+			name:       "可切换请求遇到阿里云内容安全 400 换渠道重试",
+			retryTimes: 1,
+			err:        aliyunErr,
+			want:       true,
+		},
+		{
+			name:       "可切换请求遇到阿里云仅有 code 的 400 换渠道重试",
+			retryTimes: 1,
+			err: types.WithOpenAIError(types.OpenAIError{
+				Message: "输入内容审核未通过",
+				Type:    "data_inspection_failed",
+				Code:    "data_inspection_failed",
+			}, http.StatusBadRequest),
+			want: true,
+		},
+		{
+			name:       "可切换请求遇到阿里云原生 DataInspectionFailed 换渠道重试",
+			retryTimes: 1,
+			err: types.WithOpenAIError(types.OpenAIError{
+				Message: "输入内容审核未通过",
+				Type:    "DataInspectionFailed",
+				Code:    "DataInspectionFailed",
+			}, http.StatusBadRequest),
+			want: true,
+		},
+		{
+			name:       "重试次数耗尽不再换渠道",
+			retryTimes: 0,
+			err:        aliyunErr,
+			want:       false,
+		},
+		{
+			name:       "指定渠道遇到阿里云 400 不换渠道",
+			pinned:     true,
+			retryTimes: 1,
+			err:        aliyunErr,
+			want:       false,
+		},
+		{
+			name:       "context_length_exceeded 400 不换渠道",
+			retryTimes: 1,
+			err: types.WithOpenAIError(types.OpenAIError{
+				Message: "This model's maximum context length is 8192 tokens.",
+				Type:    "invalid_request_error",
+				Code:    "context_length_exceeded",
+			}, http.StatusBadRequest),
+			want: false,
+		},
+		{
+			name:       "普通 invalid_request_error 400 不换渠道",
+			retryTimes: 1,
+			err: types.WithOpenAIError(types.OpenAIError{
+				Message: "messages: field required",
+				Type:    "invalid_request_error",
+			}, http.StatusBadRequest),
+			want: false,
+		},
+		{
+			name:       "泛泛含 inappropriate content 的 OpenAI content_policy 400 不换渠道",
+			retryTimes: 1,
+			err: types.WithOpenAIError(types.OpenAIError{
+				Message: "Your request was rejected by our content_policy because it may contain inappropriate content.",
+				Type:    "invalid_request_error",
+				Code:    "content_policy_violation",
+			}, http.StatusBadRequest),
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newRetryTestContext()
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			if tt.pinned {
+				c.Set("specific_channel_id", "42")
+			}
+			assert.Equal(t, tt.want, shouldRetry(c, tt.err, tt.retryTimes))
 		})
 	}
 }
