@@ -156,18 +156,19 @@ func TestAliyunDataInspectionIsUpstreamRequestRejection(t *testing.T) {
 		operation_setting.AutomaticDisableStatusCodeRanges = origRanges
 	})
 
-	parseRelay400 := func(body string) *types.NewAPIError {
+	parseRelay400 := func(showBody bool, body string) *types.NewAPIError {
 		resp := &http.Response{
 			StatusCode: http.StatusBadRequest,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
 			Body:       io.NopCloser(strings.NewReader(body)),
 		}
-		return RelayErrorHandler(context.Background(), resp, false)
+		return RelayErrorHandler(context.Background(), resp, showBody)
 	}
 
+	compatibleBody := `{"error":{"code":"data_inspection_failed","message":"Input text data may contain inappropriate content.","param":null,"type":"data_inspection_failed"},"request_id":"test"}`
 	// 验证真实形状的阿里云 OpenAI 兼容 400 经过 RelayErrorHandler 解析后，err.Error() 不含 code/type，
-	// 因此 IsUpstreamRequestRejection 必须同时检查 ToOpenAIError() 的 Type/Code。
-	parsedCompatible := parseRelay400(`{"error":{"code":"data_inspection_failed","message":"Input text data may contain inappropriate content.","param":null,"type":"data_inspection_failed"},"request_id":"test"}`)
+	// 因此阿里云判定读取 ToOpenAIError() 的 Type/Code/Message。
+	parsedCompatible := parseRelay400(false, compatibleBody)
 	assert.Equal(t, "Input text data may contain inappropriate content.", parsedCompatible.Error())
 
 	tests := []struct {
@@ -176,42 +177,42 @@ func TestAliyunDataInspectionIsUpstreamRequestRejection(t *testing.T) {
 		wantRejection bool
 	}{
 		{
-			name:          "兼容模式完整回包经 RelayErrorHandler 解析",
+			name:          "兼容模式完整回包经 RelayErrorHandler(showBody=false) 解析",
 			err:           parsedCompatible,
 			wantRejection: true,
 		},
 		{
+			name:          "兼容模式完整回包经 RelayErrorHandler(showBody=true) 解析",
+			err:           parseRelay400(true, compatibleBody),
+			wantRejection: true,
+		},
+		{
 			name:          "兼容模式只有 code/type 没有英文 message（经 RelayErrorHandler 解析）",
-			err:           parseRelay400(`{"error":{"code":"data_inspection_failed","message":"输入内容审核未通过","param":null,"type":"data_inspection_failed"},"request_id":"test"}`),
+			err:           parseRelay400(false, `{"error":{"code":"data_inspection_failed","message":"输入内容审核未通过","param":null,"type":"data_inspection_failed"},"request_id":"test"}`),
 			wantRejection: true,
 		},
 		{
-			name:          "兼容模式只有 code 没有英文 message",
-			err:           types.WithOpenAIError(types.OpenAIError{Code: "data_inspection_failed", Type: "invalid_request_error", Message: "内容审核未通过"}, http.StatusBadRequest),
+			name:          "只有 code/type 无 message",
+			err:           types.WithOpenAIError(types.OpenAIError{Code: "data_inspection_failed", Type: "data_inspection_failed"}, http.StatusBadRequest),
 			wantRejection: true,
 		},
 		{
-			name:          "原生接口 DataInspectionFailed 只有 code 没有英文 message",
-			err:           types.WithOpenAIError(types.OpenAIError{Code: "DataInspectionFailed", Type: "DataInspectionFailed", Message: "内容审核未通过"}, http.StatusBadRequest),
-			wantRejection: true,
-		},
-		{
-			name:          "只有 Input message",
+			name:          "只有 Input data message",
 			err:           types.WithOpenAIError(types.OpenAIError{Type: "invalid_request_error", Message: "Input data may contain inappropriate content."}, http.StatusBadRequest),
 			wantRejection: true,
 		},
 		{
-			name:          "只有 Input text message",
+			name:          "只有 Input text data message",
 			err:           types.WithOpenAIError(types.OpenAIError{Type: "invalid_request_error", Message: "Input text data may contain inappropriate content."}, http.StatusBadRequest),
 			wantRejection: true,
 		},
 		{
-			name:          "只有 Input image message",
+			name:          "只有 Input image data message",
 			err:           types.WithOpenAIError(types.OpenAIError{Type: "invalid_request_error", Message: "Input image data may contain inappropriate content."}, http.StatusBadRequest),
 			wantRejection: true,
 		},
 		{
-			name:          "只有 Output message",
+			name:          "只有 Output data message",
 			err:           types.WithOpenAIError(types.OpenAIError{Type: "invalid_request_error", Message: "Output data may contain inappropriate content."}, http.StatusBadRequest),
 			wantRejection: true,
 		},
@@ -228,6 +229,26 @@ func TestAliyunDataInspectionIsUpstreamRequestRejection(t *testing.T) {
 		{
 			name:          "泛泛含 inappropriate content 的 OpenAI content_policy 不匹配阿里云",
 			err:           types.WithOpenAIError(types.OpenAIError{Code: "content_policy_violation", Type: "invalid_request_error", Message: "Your request was rejected by our content_policy because it may contain inappropriate content."}, http.StatusBadRequest),
+			wantRejection: false,
+		},
+		{
+			name:          "code=content_policy_violation 且含 data may contain inappropriate content 不匹配阿里云",
+			err:           types.WithOpenAIError(types.OpenAIError{Code: "content_policy_violation", Type: "invalid_request_error", Message: "Your data may contain inappropriate content."}, http.StatusBadRequest),
+			wantRejection: false,
+		},
+		{
+			name:          "本地 new_api_error 带阿里云原文不算单请求拒绝",
+			err:           types.NewError(errors.New("data_inspection_failed: Input text data may contain inappropriate content."), types.ErrorCodeInvalidRequest),
+			wantRejection: false,
+		},
+		{
+			name:          "违规费 code 带阿里云原文不算单请求拒绝",
+			err:           types.WithOpenAIError(types.OpenAIError{Code: string(types.ErrorCodeViolationFeeGrokCSAM), Type: "data_inspection_failed", Message: "Input text data may contain inappropriate content."}, http.StatusForbidden),
+			wantRejection: false,
+		},
+		{
+			name:          "CSAM 标记带阿里云原文不算单请求拒绝",
+			err:           types.WithOpenAIError(types.OpenAIError{Code: "data_inspection_failed", Type: "data_inspection_failed", Message: "Input text data may contain inappropriate content. Failed check: SAFETY_CHECK_TYPE_CSAM"}, http.StatusBadRequest),
 			wantRejection: false,
 		},
 	}

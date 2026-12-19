@@ -562,16 +562,6 @@ func TestShouldRetryAliyunDataInspectionOnFailoverEligibleRequest(t *testing.T) 
 			want: true,
 		},
 		{
-			name:       "可切换请求遇到阿里云原生 DataInspectionFailed 换渠道重试",
-			retryTimes: 1,
-			err: types.WithOpenAIError(types.OpenAIError{
-				Message: "输入内容审核未通过",
-				Type:    "DataInspectionFailed",
-				Code:    "DataInspectionFailed",
-			}, http.StatusBadRequest),
-			want: true,
-		},
-		{
 			name:       "重试次数耗尽不再换渠道",
 			retryTimes: 0,
 			err:        aliyunErr,
@@ -610,6 +600,42 @@ func TestShouldRetryAliyunDataInspectionOnFailoverEligibleRequest(t *testing.T) 
 				Message: "Your request was rejected by our content_policy because it may contain inappropriate content.",
 				Type:    "invalid_request_error",
 				Code:    "content_policy_violation",
+			}, http.StatusBadRequest),
+			want: false,
+		},
+		{
+			name:       "code=content_policy_violation 且含 data may contain inappropriate content 不换渠道",
+			retryTimes: 1,
+			err: types.WithOpenAIError(types.OpenAIError{
+				Message: "Your data may contain inappropriate content.",
+				Type:    "invalid_request_error",
+				Code:    "content_policy_violation",
+			}, http.StatusBadRequest),
+			want: false,
+		},
+		{
+			name:       "本地 new_api_error 带阿里云原文不换渠道",
+			retryTimes: 1,
+			err:        types.NewError(errors.New("data_inspection_failed: Input text data may contain inappropriate content."), types.ErrorCodeInvalidRequest),
+			want:       false,
+		},
+		{
+			name:       "违规费 code 带阿里云原文不换渠道",
+			retryTimes: 1,
+			err: types.WithOpenAIError(types.OpenAIError{
+				Message: "Input text data may contain inappropriate content.",
+				Type:    "data_inspection_failed",
+				Code:    string(types.ErrorCodeViolationFeeGrokCSAM),
+			}, http.StatusForbidden),
+			want: false,
+		},
+		{
+			name:       "CSAM 标记带阿里云原文不换渠道",
+			retryTimes: 1,
+			err: types.WithOpenAIError(types.OpenAIError{
+				Message: "Input text data may contain inappropriate content. Failed check: SAFETY_CHECK_TYPE_CSAM",
+				Type:    "data_inspection_failed",
+				Code:    "data_inspection_failed",
 			}, http.StatusBadRequest),
 			want: false,
 		},
