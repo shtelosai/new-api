@@ -54,3 +54,38 @@ func TestSetEventStreamHeadersBoundsStreamWritesByBudget(t *testing.T) {
 	assert.False(t, recorder.deadlines[0].Before(before.Add(streamWriteTimeout+450*time.Second)))
 	assert.Contains(t, recorder.Body.String(), "data: AAAA")
 }
+
+// nonUnwrappingResponseWriter 模拟没有 Unwrap 方法的外层 gin.ResponseWriter。
+type nonUnwrappingResponseWriter struct {
+	gin.ResponseWriter
+}
+
+func TestPingBytesWrittenAndEventStreamHeadersSet(t *testing.T) {
+	t.Run("未设 SSE 头时不统计心跳字节", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		assert.False(t, EventStreamHeadersSet(c))
+		require.NoError(t, PingData(c))
+		assert.Equal(t, int64(0), PingBytesWritten(c))
+	})
+
+	t.Run("外层包无 Unwrap 的 ResponseWriter 时仍累计心跳字节", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		SetEventStreamHeaders(c)
+		assert.True(t, EventStreamHeadersSet(c))
+
+		require.NoError(t, PingData(c))
+		assert.Equal(t, int64(len(": PING\n\n")), PingBytesWritten(c))
+
+		// 外层再包一层不实现 Unwrap 的 ResponseWriter，计数不依赖 writer 链。
+		c.Writer = &nonUnwrappingResponseWriter{ResponseWriter: c.Writer}
+		require.NoError(t, PingData(c))
+		assert.Equal(t, int64(2*len(": PING\n\n")), PingBytesWritten(c))
+		assert.Equal(t, 2*len(": PING\n\n"), c.Writer.Size())
+
+		// 重复调用 SetEventStreamHeaders 不重置计数。
+		SetEventStreamHeaders(c)
+		assert.Equal(t, int64(2*len(": PING\n\n")), PingBytesWritten(c))
+	})
+}

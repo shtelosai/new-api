@@ -109,6 +109,10 @@ func relayOutputCommitted(c *gin.Context) bool {
 	if c == nil || c.Writer == nil || !c.Writer.Written() {
 		return false
 	}
+	// 仅写出心跳字节时未提交业务内容，跨重试累计统计。
+	if pingBytes := helper.PingBytesWritten(c); pingBytes > 0 && int64(c.Writer.Size()) <= pingBytes {
+		return false
+	}
 	if claudeStreamGateActive(c) && !common.GetContextKeyBool(c, constant.ContextKeyClaudeStreamCommitted) {
 		return false
 	}
@@ -119,26 +123,34 @@ func relayOutputCommitted(c *gin.Context) bool {
 }
 
 func writeRelayError(c *gin.Context, relayFormat types.RelayFormat, newAPIError *types.NewAPIError) {
-	if c.Writer.Written() && service.TworkResponsesFailoverEnabled(c) {
-		oai := newAPIError.ToOpenAIError()
-		if err := helper.ObjectData(c, gin.H{"type": "error", "code": oai.Code, "message": oai.Message}); err != nil {
-			logger.LogError(c, "发送 Responses 流错误失败: "+err.Error())
-		}
-		return
-	}
-	if c.Writer.Written() && (claudeStreamGateActive(c) || openAIStreamGateActive(c)) {
-		if relayFormat == types.RelayFormatClaude {
-			err := helper.ClaudeData(c, dto.ClaudeResponse{
+	// 已设 SSE 头或流闸门开启且已写出字节时，一律写流内错误，避免把裸 JSON 追加到 200 流里。
+	if c.Writer.Written() && (helper.EventStreamHeadersSet(c) || claudeStreamGateActive(c) || openAIStreamGateActive(c)) {
+		switch relayFormat {
+		case types.RelayFormatClaude:
+			claudeErr := newAPIError.ToClaudeError()
+			if newAPIError.StatusCode == http.StatusRequestEntityTooLarge {
+				// 流内无法传递 HTTP 413，改用 Anthropic 官方 413 错误类型。
+				claudeErr.Type = "request_too_large"
+			}
+			if err := helper.ClaudeData(c, dto.ClaudeResponse{
 				Type:  "error",
-				Error: newAPIError.ToClaudeError(),
-			})
-			if err != nil {
+				Error: claudeErr,
+			}); err != nil {
 				logger.LogError(c, "send claude stream error failed: "+err.Error())
 			}
-			return
-		}
-		if err := helper.ObjectData(c, gin.H{"error": newAPIError.ToOpenAIError()}); err != nil {
-			logger.LogError(c, "send openai stream error failed: "+err.Error())
+		case types.RelayFormatOpenAIResponses:
+			oai := newAPIError.ToOpenAIError()
+			code := oai.Code
+			if code == nil || fmt.Sprintf("%v", code) == "" {
+				code = oai.Type
+			}
+			if err := helper.EventObjectData(c, "error", gin.H{"type": "error", "code": code, "message": oai.Message}); err != nil {
+				logger.LogError(c, "发送 Responses 流错误失败: "+err.Error())
+			}
+		default:
+			if err := helper.ObjectData(c, gin.H{"error": newAPIError.ToOpenAIError()}); err != nil {
+				logger.LogError(c, "send openai stream error failed: "+err.Error())
+			}
 		}
 		return
 	}

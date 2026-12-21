@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -56,14 +57,41 @@ func requestContextDone(c *gin.Context) bool {
 	return c != nil && c.Request != nil && c.Request.Context().Err() != nil
 }
 
+const (
+	eventStreamHeadersSetKey = "event_stream_headers_set"
+	pingBytesWrittenKey      = "event_stream_ping_bytes"
+)
+
+// EventStreamHeadersSet 判断本请求是否已设置过 SSE 响应头。
+func EventStreamHeadersSet(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	return c.GetBool(eventStreamHeadersSetKey)
+}
+
+// PingBytesWritten 返回本请求累计写入的心跳字节数；未设 SSE 头时返回 0。
+func PingBytesWritten(c *gin.Context) int64 {
+	if c == nil {
+		return 0
+	}
+	if value, ok := c.Get(pingBytesWrittenKey); ok {
+		if counter, ok := value.(*atomic.Int64); ok && counter != nil {
+			return counter.Load()
+		}
+	}
+	return 0
+}
+
 func SetEventStreamHeaders(c *gin.Context) {
 	// 检查是否已经设置过头部
-	if _, exists := c.Get("event_stream_headers_set"); exists {
+	if EventStreamHeadersSet(c) {
 		return
 	}
 
-	// 设置标志，表示头部已经设置过
-	c.Set("event_stream_headers_set", true)
+	// 设置标志，表示头部已经设置过；心跳字节计数跨重试保留。
+	c.Set(eventStreamHeadersSetKey, true)
+	c.Set(pingBytesWrittenKey, &atomic.Int64{})
 
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	c.Writer.Header().Set("Cache-Control", "no-cache")
@@ -142,9 +170,37 @@ func PingData(c *gin.Context) error {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	if _, err := c.Writer.Write([]byte(": PING\n\n")); err != nil {
+	n, err := c.Writer.Write([]byte(": PING\n\n"))
+	if n > 0 {
+		if value, ok := c.Get(pingBytesWrittenKey); ok {
+			if counter, ok := value.(*atomic.Int64); ok && counter != nil {
+				counter.Add(int64(n))
+			}
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("write ping data failed: %w", err)
 	}
+	return FlushWriter(c)
+}
+
+// EventObjectData 写入带 event 名称的 SSE JSON 帧并刷新。
+func EventObjectData(c *gin.Context, eventName string, object interface{}) error {
+	if c == nil || c.Writer == nil {
+		return errors.New("context or writer is nil")
+	}
+	if requestContextDone(c) {
+		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
+	}
+	if object == nil {
+		return errors.New("object is nil")
+	}
+	jsonData, err := common.Marshal(object)
+	if err != nil {
+		return fmt.Errorf("error marshalling object: %w", err)
+	}
+	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", eventName)})
+	c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonData)})
 	return FlushWriter(c)
 }
 
