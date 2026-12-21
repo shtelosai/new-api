@@ -123,7 +123,10 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 			}
 		case "response.failed", "response.error":
 			if streamResp.Response != nil {
-				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && oaiErr.Type != "" {
+				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && (oaiErr.Type != "" || (oaiErr.Code != nil && fmt.Sprint(oaiErr.Code) != "") || oaiErr.Message != "") {
+					if oaiErr.Type == "" {
+						oaiErr.Type = "server_error"
+					}
 					streamErr = types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
 					break
 				}
@@ -282,7 +285,10 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 
 		if streamResp.Type == "response.error" || streamResp.Type == "response.failed" {
 			if streamResp.Response != nil {
-				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && oaiErr.Type != "" {
+				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && (oaiErr.Type != "" || (oaiErr.Code != nil && fmt.Sprint(oaiErr.Code) != "") || oaiErr.Message != "") {
+					if oaiErr.Type == "" {
+						oaiErr.Type = "server_error"
+					}
 					streamErr = types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
 					sr.Stop(streamErr)
 					return

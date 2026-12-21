@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -32,25 +31,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
-
-const (
-	// sameChannelRetryFastFailureWindow 本次尝试耗时小于该时长且未写出正文时，允许在原渠道短暂等待后重试一次。
-	sameChannelRetryFastFailureWindow = 5 * time.Second
-	// sameChannelRetryDelay 原渠道重试前等待时长。
-	sameChannelRetryDelay = 1 * time.Second
-)
-
-// sameChannelRetryWait 原渠道重试前的短暂等待；客户端断开时立即停止，测试可替换为推进假时钟。
-var sameChannelRetryWait = func(ctx context.Context, d time.Duration) bool {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
-}
 
 func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
 	var err *types.NewAPIError
@@ -182,107 +162,61 @@ func relayAttemptLimit(c *gin.Context, relayFormat types.RelayFormat) int {
 	return max(currentLimit, operation_setting.GetSoftFailureMaxAttempts())
 }
 
-type relayChannelFailureTracker struct {
-	channelObserved  map[int]bool
-	affinityObserved map[int]bool
-}
-
-type relayCooldownDecision struct {
-	strikes               int
-	cooled                bool
-	affinityCleared       bool
-	allowSameChannelRetry bool
-}
-
-// handleChannelFailureForRelay 按三类故障规则处理渠道冷却与会话粘性：
-// 1. 拥挤（gateway_concurrency_limit / gateway_queue_full 及限定排队原文）：不冷却渠道、不计次、不原渠道重试；
-// 2. 偶发（非硬故障/配置错误/真 429/拥挤）：首次仅记时间，>=3 秒持续失败才冷却；
-// 3. 其余（真 429、鉴权、欠费、配置错误、试探或冷却期内失败）：照旧立即冷却并清粘性。
-// 渠道未冷却时：仅命中该渠道粘性且快速失败 (<5s) 保留原粘性；其余（慢失败 >=5s 或未粘在该渠道）对当前会话写入一个冷却时长的降级绑定。
-func handleChannelFailureForRelay(c *gin.Context, relayFormat types.RelayFormat, relayInfo *relaycommon.RelayInfo, channelID int, modelName string, newAPIError *types.NewAPIError, attemptElapsed time.Duration, tracker *relayChannelFailureTracker) relayCooldownDecision {
+// recordChannelSoftCooldownForRelay 按三类故障规则处理渠道冷却与会话粘性：
+// 1. 排队超限（gateway_concurrency_limit / gateway_queue_full）：不冷却渠道、不计次；
+// 2. 偶发（非硬故障/配置错误/明确限流码/排队）：首次记计数，>=3 秒持续失败才冷却；
+// 3. 其余（真 429、明确限流码、鉴权/欠费/配置错误、试探或冷却期内失败）：照旧立即冷却。
+// 第 1、2 类未冷却渠道时，清当前对话原粘性并记为未冷却降级候选，备用成功后按备用成功时刻 + 冷却时长写降级绑定。
+func recordChannelSoftCooldownForRelay(c *gin.Context, relayFormat types.RelayFormat, relayInfo *relaycommon.RelayInfo, channelID int, modelName string, newAPIError *types.NewAPIError) int {
 	if !softFailureCooldownEnabledForRelay(c, relayFormat) {
-		return relayCooldownDecision{}
+		return 0
 	}
 	if relayInfo == nil || relayInfo.IsChannelTest || relayRequestContextDone(c) || (!service.IsChannelSideFailure(newAPIError) && !service.IsUpstreamRequestRejection(newAPIError)) {
-		return relayCooldownDecision{}
+		return 0
 	}
 
-	// 上游只拦这一条请求或这段对话时，会话照样换渠道改粘，但不让其他用户绕开这个渠道。
 	if service.IsUpstreamRequestRejection(newAPIError) {
-		service.ClearChannelAffinityBindingForChannel(c, channelID)
-		return relayCooldownDecision{affinityCleared: true}
+		if service.DeleteCurrentChannelAffinityBinding(c) {
+			service.RecordAffinityClearedForLog(c)
+		}
+		return 0
 	}
 
-	coolChannel := true
-	allowSameChannelRetry := false
-	uncooledReasonClass := ""
-
+	uncooledReason := ""
 	switch {
 	case service.IsUpstreamCongestionError(newAPIError):
-		// 第 1 类：上游排队超限，不冷却渠道、不计连续次数，直接换备用不在原渠道重试。
-		coolChannel = false
-		uncooledReasonClass = "congestion"
+		uncooledReason = "congestion"
 	case service.IsTransientChannelFailure(newAPIError):
-		// 第 2 类：偶发渠道侧故障（5xx、连接失败、流中断）；试探失败或已在冷却期内照旧立即冷却。
 		coolingOrProbe, canceled := service.IsChannelCoolingOrRecoveryProbe(c, channelID, modelName)
 		if canceled {
-			return relayCooldownDecision{}
+			return 0
 		}
 		if !coolingOrProbe {
-			shouldCool := false
-			if tracker == nil || !tracker.channelObserved[channelID] {
-				if tracker != nil {
-					tracker.channelObserved[channelID] = true
-				}
-				shouldCool, canceled = service.ObserveTransientChannelFailure(c, channelID, modelName)
-				if canceled {
-					return relayCooldownDecision{}
-				}
+			shouldCool, canceled := service.ObserveTransientChannelFailure(c, channelID, modelName)
+			if canceled {
+				return 0
 			}
 			if !shouldCool {
-				coolChannel = false
-				uncooledReasonClass = "transient"
-				allowSameChannelRetry = true
+				uncooledReason = "transient"
 			}
 		}
 	}
 
-	if !coolChannel {
-		service.RecordSoftCooldownObservedForLog(c, uncooledReasonClass)
-		hitAffinity := service.IsChannelAffinityUsedFor(c, channelID)
-		fastFailure := attemptElapsed < sameChannelRetryFastFailureWindow
-		if hitAffinity && fastFailure {
-			shouldClear := false
-			if tracker == nil || !tracker.affinityObserved[channelID] {
-				if tracker != nil {
-					tracker.affinityObserved[channelID] = true
-				}
-				shouldClear, _ = service.ObserveAffinityChannelFailure(c, channelID)
-			}
-			if shouldClear {
-				service.ClearChannelAffinityBindingForChannel(c, channelID)
-				return relayCooldownDecision{affinityCleared: true}
-			}
-			service.PreserveChannelAffinityOnUncooledFailover(c, channelID)
-			return relayCooldownDecision{allowSameChannelRetry: allowSameChannelRetry}
+	strikes := 0
+	if uncooledReason != "" {
+		service.RecordSoftCooldownObservedForLog(c, uncooledReason)
+		service.RecordAffinityUncooledFallbackCandidate(c, channelID, modelName)
+	} else {
+		errorClass := strings.TrimSpace(newAPIError.ToOpenAIError().Type)
+		if errorClass == "" {
+			errorClass = string(newAPIError.GetErrorType())
 		}
-		// 慢失败 (>=5s) 或本请求未粘在该渠道：渠道本身不冷却，但对本会话写入一个冷却时长的降级绑定。
-		if hitAffinity {
-			service.ClearChannelAffinityBindingForChannel(c, channelID)
-		}
-		fallbackDeadline := service.CooldownNow().Add(time.Duration(operation_setting.GetSoftFailureCooldownSeconds()) * time.Second)
-		service.RecordAffinityFallbackCandidate(c, channelID, modelName, fallbackDeadline)
-		return relayCooldownDecision{affinityCleared: hitAffinity}
+		strikes = service.RecordChannelFailureCooldown(c, channelID, modelName, newAPIError.StatusCode, errorClass)
 	}
-
-	// 第 3 类或已确认持续故障 / 试探失败 / 冷却期内失败：照旧立即冷却并清粘性。
-	errorClass := strings.TrimSpace(newAPIError.ToOpenAIError().Type)
-	if errorClass == "" {
-		errorClass = string(newAPIError.GetErrorType())
+	if service.DeleteCurrentChannelAffinityBinding(c) {
+		service.RecordAffinityClearedForLog(c)
 	}
-	strikes := service.RecordChannelFailureCooldown(c, channelID, modelName, newAPIError.StatusCode, errorClass)
-	service.ClearChannelAffinityBindingForChannel(c, channelID)
-	return relayCooldownDecision{strikes: strikes, cooled: true, affinityCleared: true}
+	return strikes
 }
 
 // disableChannelModelAfterFailure 不经 processChannelError 的失败路径（选中渠道配置出错、写出后断流）同样按规则升级禁用。
@@ -443,41 +377,28 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	retryParam.UseSoftFailureCooldown = useSoftFailureCooldown
 
 	setupSkips := 0
-	var channel *model.Channel
-	reuseCurrentChannel := false
-	sameChannelRetried := false
-	failureTracker := &relayChannelFailureTracker{
-		channelObserved:  make(map[int]bool),
-		affinityObserved: make(map[int]bool),
-	}
-	for reuseCurrentChannel || (!useSoftFailureCooldown && retryParam.GetRetry() <= common.RetryTimes) || (useSoftFailureCooldown && realAttempts < effectiveAttemptLimit) {
-		if !reuseCurrentChannel {
-			relayInfo.RetryIndex = retryParam.GetRetry()
-			var channelErr *types.NewAPIError
-			channel, channelErr = getChannel(c, relayInfo, retryParam)
-			if channelErr != nil {
-				logger.LogError(c, channelErr.Error())
-				if channel != nil && useSoftFailureCooldown && setupSkips < 3 {
-					// 选中的渠道自身配置出错（如没有可用密钥）：冷却它并换下一个，健康的渠道还没试。
-					setupSkips++
-					strikes := service.RecordChannelFailureCooldown(c, channel.Id, relayInfo.OriginModelName, http.StatusServiceUnavailable, "channel_setup")
-					disableChannelModelAfterFailure(c, channel, relayInfo.OriginModelName, channelErr, strikes)
-					retryParam.ExcludeChannel(channel.Id)
-					if relayInfo.LastError == nil {
-						relayInfo.LastError = channelErr
-					}
-					retryParam.IncreaseRetry()
-					continue
+	for ; (!useSoftFailureCooldown && retryParam.GetRetry() <= common.RetryTimes) || (useSoftFailureCooldown && realAttempts < effectiveAttemptLimit); retryParam.IncreaseRetry() {
+		relayInfo.RetryIndex = retryParam.GetRetry()
+		channel, channelErr := getChannel(c, relayInfo, retryParam)
+		if channelErr != nil {
+			logger.LogError(c, channelErr.Error())
+			if channel != nil && useSoftFailureCooldown && setupSkips < 3 {
+				// 选中的渠道自身配置出错（如没有可用密钥）：冷却它并换下一个，健康的渠道还没试。
+				setupSkips++
+				strikes := service.RecordChannelFailureCooldown(c, channel.Id, relayInfo.OriginModelName, http.StatusServiceUnavailable, "channel_setup")
+				disableChannelModelAfterFailure(c, channel, relayInfo.OriginModelName, channelErr, strikes)
+				retryParam.ExcludeChannel(channel.Id)
+				if relayInfo.LastError == nil {
+					relayInfo.LastError = channelErr
 				}
-				newAPIError = channelErr
-				break
+				continue
 			}
-			realAttempts++
-		} else {
-			reuseCurrentChannel = false
+			newAPIError = channelErr
+			break
 		}
-		addUsedChannel(c, channel.Id)
+		realAttempts++
 
+		addUsedChannel(c, channel.Id)
 		bodyStorage, bodyErr := common.GetBodyStorage(c)
 		if bodyErr != nil {
 			// Ensure consistent 413 for oversized bodies even when error occurs later (e.g., retry path)
@@ -509,8 +430,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			failedAfterCommit := common.GetContextKeyBool(c, constant.ContextKeyUpstreamFailedAfterCommit)
 			if failedAfterCommit && useSoftFailureCooldown && !relayRequestContextDone(c) {
 				streamErr := types.NewOpenAIError(errors.New("upstream stream failed after output"), types.ErrorCodeBadResponse, http.StatusBadGateway)
-				decision := handleChannelFailureForRelay(c, relayFormat, relayInfo, channel.Id, relayInfo.OriginModelName, streamErr, service.CooldownNow().Sub(attemptStart), failureTracker)
-				disableChannelModelAfterFailure(c, channel, relayInfo.OriginModelName, streamErr, decision.strikes)
+				strikes := recordChannelSoftCooldownForRelay(c, relayFormat, relayInfo, channel.Id, relayInfo.OriginModelName, streamErr)
+				disableChannelModelAfterFailure(c, channel, relayInfo.OriginModelName, streamErr, strikes)
 			}
 			if !failedAfterCommit && relayUpstreamFinished(c, relayInfo) {
 				common.SetContextKey(c, constant.ContextKeyTworkRelaySucceeded, true)
@@ -528,45 +449,17 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			return
 		}
 
-		attemptElapsed := service.CooldownNow().Sub(attemptStart)
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 		if relayRequestContextDone(c) {
 			break
 		}
 
-		decision := handleChannelFailureForRelay(c, relayFormat, relayInfo, channel.Id, relayInfo.OriginModelName, newAPIError, attemptElapsed, failureTracker)
+		strikes := recordChannelSoftCooldownForRelay(c, relayFormat, relayInfo, channel.Id, relayInfo.OriginModelName, newAPIError)
 		if common.GetContextKeyBool(c, constant.ContextKeyTworkImageRoute) && service.IsTworkImageChannelFailure(newAPIError) {
 			service.RecordChannelSoftCooldown(c, channel.Id, relayInfo.OriginModelName, newAPIError.StatusCode, "server_error")
 		}
-		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, decision.strikes)
-
-		// 粘在该渠道的对话遇到第 2 类偶发快速失败且未写出正文：等 1 秒并复查可用性后在原渠道再试一次，不占换渠道预算。
-		if useSoftFailureCooldown && !sameChannelRetried && decision.allowSameChannelRetry &&
-			!relayOutputCommitted(c) && attemptElapsed < sameChannelRetryFastFailureWindow &&
-			service.IsChannelAffinityUsedFor(c, channel.Id) {
-			sameChannelRetried = true
-			if !sameChannelRetryWait(c.Request.Context(), sameChannelRetryDelay) {
-				break
-			}
-			ch, chErr := model.CacheGetChannel(channel.Id)
-			disabled, disabledErr := model.IsChannelModelDisabled(channel.Id, relayInfo.OriginModelName)
-			coolingOrProbe, canceled := service.IsChannelCoolingOrRecoveryProbe(c, channel.Id, relayInfo.OriginModelName)
-			if canceled {
-				break
-			}
-			if chErr == nil && ch != nil && ch.Status == common.ChannelStatusEnabled &&
-				disabledErr == nil && !disabled && !coolingOrProbe {
-				service.RecordSameChannelRetriedForLog(c)
-				reuseCurrentChannel = true
-				continue
-			}
-			// 等待期间渠道被禁用、进入冷却或复查出错：放弃原渠道重试，直接排除并换备用。
-			if coolingOrProbe {
-				service.RecordAffinityCoolingCandidate(c, channel.Id, relayInfo.OriginModelName)
-			}
-			service.ClearChannelAffinityBindingForChannel(c, channel.Id)
-		}
+		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, strikes)
 
 		softModelHealthFailure := useSoftFailureCooldown && service.IsRelaySoftFailure(c, newAPIError)
 		if softModelHealthFailure {
@@ -585,7 +478,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 		retryParam.ExcludeChannel(channel.Id)
-		retryParam.IncreaseRetry()
 	}
 	if useSoftFailureCooldown {
 		recordChannelSoftFailoverTerminalOutcome(c, false)

@@ -309,3 +309,76 @@ func TestFailureObservationRedisErrorCircuitBreaksObserveClearAndFallback(t *tes
 	assert.Equal(t, now.Add(60*time.Second), deadline)
 	assert.Empty(t, hook.take(), "同一请求 Redis 出错一次后，观察、清除与收尾均不得再访问 Redis")
 }
+
+func TestFailureObservationConcurrentFailAndSuccessRace(t *testing.T) {
+	for _, useRedis := range []bool{false, true} {
+		name := "memory"
+		if useRedis {
+			name = "redis"
+		}
+		t.Run(name, func(t *testing.T) {
+			setupChannelSoftCooldownTest(t, true, 60)
+			var clockMu sync.Mutex
+			now := time.Date(2026, 12, 21, 16, 0, 0, 0, time.UTC)
+			restoreClock := SetCooldownClockForTest(func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return now
+			})
+			t.Cleanup(restoreClock)
+
+			var hook *redisCmdCounterHook
+			if useRedis {
+				mr := miniredis.RunT(t)
+				rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+				hook = &redisCmdCounterHook{}
+				rdb.AddHook(hook)
+				origRDB := common.RDB
+				common.RDB = rdb
+				common.RedisEnabled = true
+				ResetSoftCooldownAndAffinityCachesForTest()
+				t.Cleanup(func() {
+					common.RDB = origRDB
+					common.RedisEnabled = false
+					ResetSoftCooldownAndAffinityCachesForTest()
+					_ = rdb.Close()
+				})
+			}
+
+			modelName := "race-model-" + name
+			var wg sync.WaitGroup
+			for g := 0; g < 16; g++ {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					for step := 0; step < 20; step++ {
+						c, _ := gin.CreateTestContext(httptest.NewRecorder())
+						c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+						clockMu.Lock()
+						attemptStart := now
+						if step%5 == 0 {
+							now = now.Add(100 * time.Millisecond)
+						}
+						clockMu.Unlock()
+
+						if (id+step)%2 == 0 {
+							shouldCool, canceled := ObserveTransientChannelFailure(c, 9901, modelName)
+							assert.False(t, canceled)
+							if shouldCool {
+								RecordChannelFailureCooldown(c, 9901, modelName, http.StatusInternalServerError, "server_error")
+							}
+						} else {
+							_, _ = GetChannelSoftCooldown(c, 9901, modelName)
+							ClearChannelFailureObservationsOnSuccess(c, 9901, modelName, attemptStart)
+						}
+					}
+				}(g)
+			}
+			wg.Wait()
+			if hook != nil {
+				assert.NotEmpty(t, hook.take(), "Redis 模式并发用例应实际访问 miniredis")
+			}
+		})
+	}
+}

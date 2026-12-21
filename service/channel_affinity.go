@@ -20,13 +20,11 @@ import (
 )
 
 const (
-	ginKeyChannelAffinityCacheKey      = "channel_affinity_cache_key"
-	ginKeyChannelAffinityTTLSeconds    = "channel_affinity_ttl_seconds"
-	ginKeyChannelAffinityMeta          = "channel_affinity_meta"
-	ginKeyChannelAffinityLogInfo       = "channel_affinity_log_info"
-	ginKeyChannelAffinitySkipRetry     = "channel_affinity_skip_retry_on_failure"
-	ginKeyChannelAffinityUsedChannelID = "channel_affinity_used_channel_id"
-	ginKeyPreserveAffinityChannelID    = "channel_affinity_preserve_channel_id"
+	ginKeyChannelAffinityCacheKey   = "channel_affinity_cache_key"
+	ginKeyChannelAffinityTTLSeconds = "channel_affinity_ttl_seconds"
+	ginKeyChannelAffinityMeta       = "channel_affinity_meta"
+	ginKeyChannelAffinityLogInfo    = "channel_affinity_log_info"
+	ginKeyChannelAffinitySkipRetry  = "channel_affinity_skip_retry_on_failure"
 
 	channelAffinityCacheNamespace           = "new-api:channel_affinity:v1"
 	channelAffinityUsageCacheStatsNamespace = "new-api:channel_affinity_usage_cache_stats:v1"
@@ -705,7 +703,6 @@ func MarkChannelAffinityUsed(c *gin.Context, selectedGroup string, channelID int
 	if c == nil || channelID <= 0 {
 		return
 	}
-	c.Set(ginKeyChannelAffinityUsedChannelID, channelID)
 	meta, ok := getChannelAffinityMeta(c)
 	if !ok {
 		return
@@ -739,36 +736,6 @@ func AppendChannelAffinityAdminInfo(c *gin.Context, adminInfo map[string]interfa
 	adminInfo["channel_affinity"] = anyInfo
 }
 
-func IsChannelAffinityUsedFor(c *gin.Context, channelID int) bool {
-	return c != nil && channelID > 0 && c.GetInt(ginKeyChannelAffinityUsedChannelID) == channelID
-}
-
-// PreserveChannelAffinityOnUncooledFailover 在命中粘性且快速失败的切换中保留原粘性，避免把会话写成备用渠道。
-func PreserveChannelAffinityOnUncooledFailover(c *gin.Context, channelID int) {
-	if c == nil || channelID <= 0 {
-		return
-	}
-	if c.GetInt(ginKeyPreserveAffinityChannelID) == 0 {
-		c.Set(ginKeyPreserveAffinityChannelID, channelID)
-	}
-}
-
-// ClearChannelAffinityBindingForChannel 仅在未保留其他渠道粘性时删除当前会话粘性并记录日志。
-func ClearChannelAffinityBindingForChannel(c *gin.Context, channelID int) bool {
-	if c == nil {
-		return false
-	}
-	if preservedID := c.GetInt(ginKeyPreserveAffinityChannelID); preservedID > 0 && preservedID != channelID {
-		return false
-	}
-	c.Set(ginKeyPreserveAffinityChannelID, 0)
-	if DeleteCurrentChannelAffinityBinding(c) {
-		RecordAffinityClearedForLog(c)
-		return true
-	}
-	return false
-}
-
 func RecordChannelAffinity(c *gin.Context, channelID int) {
 	if channelID <= 0 {
 		return
@@ -780,11 +747,6 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 	if setting.SwitchOnSuccess && c != nil {
 		if successChannelID := c.GetInt("channel_id"); successChannelID > 0 {
 			channelID = successChannelID
-		}
-	}
-	if c != nil {
-		if preservedID := c.GetInt(ginKeyPreserveAffinityChannelID); preservedID > 0 && preservedID != channelID {
-			return
 		}
 	}
 	cacheKey, ttlSeconds, ok := getChannelAffinityContext(c)

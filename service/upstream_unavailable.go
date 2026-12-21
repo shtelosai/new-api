@@ -68,14 +68,7 @@ var upstreamRequestRejectionFragments = []string{
 	"在这段对话里拒绝了回答",
 }
 
-// 上游瞬时拥挤（账号/用户层排队打满）：不代表渠道坏了，不冷却渠道、不计连续失败次数。
-var upstreamCongestionFragments = []string{
-	"concurrency limit exceeded for user",
-	"concurrency limit exceeded for account",
-	"too many pending requests",
-}
-
-// 明确的真限流/配额耗尽码：即使上游文案带排队字样也必须按旧规则处理，不能误判成排队。
+// 明确的真限流/配额耗尽码：不论 HTTP 状态码，一律排除出排队超限与偶发故障，按第 3 类走旧规则。
 var explicitRateLimitErrorCodes = map[string]struct{}{
 	"rate_limit_exceeded":          {},
 	"insufficient_quota":           {},
@@ -87,46 +80,49 @@ var explicitRateLimitErrorCodes = map[string]struct{}{
 	"resource_exhausted":           {},
 }
 
-// IsUpstreamCongestionError 判断错误是否属于上游瞬时拥挤（第 1 类）。
-// 先排除硬故障（鉴权/欠费/没开通）和明确的真限流码；再认排队错误码与严格限定的排队原文。
-func IsUpstreamCongestionError(err *types.NewAPIError) bool {
-	if err == nil || err.GetErrorType() == types.ErrorTypeNewAPIError {
-		return false
-	}
-	if IsHardChannelFailure(err) {
-		return false
-	}
+func hasExplicitRateLimitCode(err *types.NewAPIError) bool {
 	oai := err.ToOpenAIError()
-	codes := []string{
+	for _, code := range []string{
 		normalizeModelHealthText(openAIErrorCodeToString(oai.Code)),
 		normalizeModelHealthText(oai.Type),
 		normalizeModelHealthText(string(err.GetErrorCode())),
-	}
-	for _, code := range codes {
-		if _, isRealRateLimit := explicitRateLimitErrorCodes[code]; isRealRateLimit {
-			return false
+	} {
+		if _, ok := explicitRateLimitErrorCodes[code]; ok {
+			return true
 		}
 	}
-	for _, code := range codes {
+	return false
+}
+
+// IsUpstreamCongestionError 判断错误是否属于上游排队超限（第 1 类）：
+// 仅认错误码 gateway_concurrency_limit / gateway_queue_full（先排除硬故障与明确真限流码）。
+func IsUpstreamCongestionError(err *types.NewAPIError) bool {
+	if err == nil || err.GetErrorType() == types.ErrorTypeNewAPIError || IsHardChannelFailure(err) || hasExplicitRateLimitCode(err) {
+		return false
+	}
+	oai := err.ToOpenAIError()
+	for _, code := range []string{
+		normalizeModelHealthText(openAIErrorCodeToString(oai.Code)),
+		normalizeModelHealthText(oai.Type),
+		normalizeModelHealthText(string(err.GetErrorCode())),
+	} {
 		if code == "gateway_concurrency_limit" || code == "gateway_queue_full" {
 			return true
 		}
 	}
-	text := normalizeModelHealthText(strings.Join([]string{oai.Message, err.Error()}, " "))
-	return containsAnyModelHealthFragment(text, upstreamCongestionFragments)
+	return false
 }
 
 // IsTransientChannelFailure 判断可切换的渠道侧故障是否属于偶发类（第 2 类）：
-// 非硬故障、非配置错误、非真 429、非拥挤（主要是 5xx、连接失败、流中断）。
+// 非硬故障、非配置错误、非真 429/明确限流配额码、非排队超限（主要是 5xx、连接失败、流中断）。
 func IsTransientChannelFailure(err *types.NewAPIError) bool {
 	if !IsChannelSideFailure(err) || IsUpstreamRequestRejection(err) || IsUpstreamCongestionError(err) || IsHardChannelFailure(err) || types.IsChannelError(err) {
 		return false
 	}
-	if err.StatusCode == http.StatusTooManyRequests {
+	if err.StatusCode == http.StatusTooManyRequests || hasExplicitRateLimitCode(err) {
 		return false
 	}
-	oai := err.ToOpenAIError()
-	return classifyChannelSoftCooldownError(err.StatusCode, oai.Type) != "rate_limit"
+	return classifyChannelSoftCooldownError(err.StatusCode, err.ToOpenAIError().Type) != "rate_limit"
 }
 
 var aliyunDataInspectionMessagePattern = regexp.MustCompile(`^(input|output)( [a-z]+)? data may contain inappropriate content`)

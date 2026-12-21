@@ -509,7 +509,7 @@ func TestRecordChannelSoftCooldownForRelayHonorsRoutingBoundaries(t *testing.T) 
 			}
 			healthSetting.SoftFailureCooldownEnabled = tt.enabled
 
-			handleChannelFailureForRelay(c, tt.relayFormat, tt.info, channelID, modelName, tt.err, 0, nil)
+			recordChannelSoftCooldownForRelay(c, tt.relayFormat, tt.info, channelID, modelName, tt.err)
 
 			healthSetting.SoftFailureCooldownEnabled = true
 			entry, cooling := service.GetChannelSoftCooldown(c, channelID, modelName)
