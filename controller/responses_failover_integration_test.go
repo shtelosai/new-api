@@ -80,6 +80,7 @@ func requestResponsesFailover(router *gin.Engine, name, session string, stream b
 }
 
 func TestResponsesFailoverRebindsAndSkipsCoolingChannels(t *testing.T) {
+	clock := newFakeCooldownClock(t)
 	var hosts []string
 	broken := false
 	router, name, channels := setupResponsesFailoverTest(t, relayRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
@@ -94,6 +95,14 @@ func TestResponsesFailoverRebindsAndSkipsCoolingChannels(t *testing.T) {
 	require.Equal(t, 200, w.Code)
 	require.Equal(t, []string{"channel-9700.test"}, hosts)
 	broken = true
+	// 503 属于第 2 类偶发故障：先由另一请求记下首次失败时间，>=3 秒后 session-a 再次失败即确认持续故障并冷却改粘。
+	hosts = nil
+	wInit := requestResponsesFailover(router, name, "session-init", false)
+	require.Equal(t, 200, wInit.Code, wInit.Body.String())
+	_, coolingBefore := service.GetChannelSoftCooldown(nil, channels[0].Id, name)
+	require.False(t, coolingBefore)
+	clock.Advance(3 * time.Second)
+
 	hosts = nil
 	w = requestResponsesFailover(router, name, "session-a", false)
 	require.Equal(t, 200, w.Code, w.Body.String())
@@ -117,6 +126,7 @@ func TestResponsesFailoverRebindsAndSkipsCoolingChannels(t *testing.T) {
 func TestResponsesFailedStreamDoesNotBindOrAppendAnotherReply(t *testing.T) {
 	for _, terminal := range []string{`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"upstream service error"}}}` + "\n\n", ""} {
 		t.Run(fmt.Sprintf("terminal-%t", terminal != ""), func(t *testing.T) {
+			clock := newFakeCooldownClock(t)
 			var hosts []string
 			router, name, channels := setupResponsesFailoverTest(t, relayRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 				hosts = append(hosts, req.URL.Host)
@@ -129,6 +139,16 @@ func TestResponsesFailedStreamDoesNotBindOrAppendAnotherReply(t *testing.T) {
 			assert.Contains(t, w.Body.String(), `"type":"error"`)
 			assert.NotContains(t, w.Body.String(), "}{")
 			_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, name)
+			assert.False(t, cooling, "单次写出后断流按第 2 类只记时间")
+
+			// >=3 秒后再断流即确认持续故障并冷却，下一次请求直接走备用渠道。
+			clock.Advance(3 * time.Second)
+			hosts = nil
+			w2 := requestResponsesFailover(router, name, "stream-a", true)
+			assert.Equal(t, []string{"channel-9700.test"}, hosts)
+			assert.Contains(t, w2.Body.String(), "partial")
+			assert.Contains(t, w2.Body.String(), `"type":"error"`)
+			_, cooling = service.GetChannelSoftCooldown(nil, channels[0].Id, name)
 			assert.True(t, cooling)
 			hosts = nil
 			requestResponsesFailover(router, name, "stream-a", true)
@@ -177,6 +197,7 @@ func TestResponsesPreOutputFailuresTryRemainingPriorities(t *testing.T) {
 }
 
 func TestResponsesExhaustionPreservesLastErrorAndThenSkipsAllCooling(t *testing.T) {
+	clock := newFakeCooldownClock(t)
 	var hosts []string
 	router, name, _ := setupResponsesFailoverTest(t, relayRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		hosts = append(hosts, req.URL.Host)
@@ -188,15 +209,24 @@ func TestResponsesExhaustionPreservesLastErrorAndThenSkipsAllCooling(t *testing.
 	assert.Contains(t, w.Body.String(), service.UpstreamUnavailableMessage)
 	assert.NotContains(t, w.Body.String(), "failed upstream")
 	assert.Len(t, hosts, 3)
+
+	// 503 为第 2 类偶发故障：>=3 秒后再全部失败才进入全冷却状态。
+	clock.Advance(3 * time.Second)
+	hosts = nil
+	w = requestResponsesFailover(router, name, "exhausted-2", false)
+	assert.Equal(t, 503, w.Code)
+	assert.Len(t, hosts, 3)
+
 	hosts = nil
 	// 全部在冷却：先放行最早到期的那一个试一次，还失败才回繁忙。
-	w = requestResponsesFailover(router, name, "exhausted", false)
+	w = requestResponsesFailover(router, name, "exhausted-3", false)
 	assert.Equal(t, 503, w.Code)
 	assert.Contains(t, w.Body.String(), service.UpstreamUnavailableMessage)
 	assert.Len(t, hosts, 1)
 }
 
 func TestResponsesTransientFailureDoesNotPersistDisable(t *testing.T) {
+	clock := newFakeCooldownClock(t)
 	router, name, channels := setupResponsesFailoverTest(t, relayRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		status, body := 200, `{"status":"completed","output":[]}`
 		if req.URL.Host == "channel-9700.test" {
@@ -216,6 +246,8 @@ func TestResponsesTransientFailureDoesNotPersistDisable(t *testing.T) {
 	require.NoError(t, model.DB.Model(channels[0]).Update("auto_ban", 1).Error)
 	model.InitChannelCache()
 	require.Equal(t, 200, requestResponsesFailover(router, name, "disable", false).Code)
+	clock.Advance(3 * time.Second)
+	require.Equal(t, 200, requestResponsesFailover(router, name, "disable-2", false).Code)
 	require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, time.Second, 10*time.Millisecond)
 	var count int64
 	require.NoError(t, model.DB.Model(&model.ChannelModelDisabled{}).Where("channel_id = ? AND model = ?", channels[0].Id, name).Count(&count).Error)
@@ -241,6 +273,7 @@ func (b closeClientAtEOF) Read(p []byte) (int, error) {
 func (closeClientAtEOF) Close() error { return nil }
 
 func TestResponsesNonStreamProbeIsNotConfirmedAfterClientLeaves(t *testing.T) {
+	clock := newFakeCooldownClock(t)
 	var hosts []string
 	broken := true
 	var clientGone context.CancelFunc
@@ -257,10 +290,13 @@ func TestResponsesNonStreamProbeIsNotConfirmedAfterClientLeaves(t *testing.T) {
 		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: reader, Request: req}, nil
 	}))
 	operation_setting.GetChannelHealthSetting().SoftFailureCooldownSeconds = 1
+	require.Equal(t, 200, requestResponsesFailover(router, name, "probe-init", false).Code)
+	clock.Advance(3 * time.Second)
+	hosts = nil
 	require.Equal(t, 200, requestResponsesFailover(router, name, "probe-a", false).Code)
 	require.Equal(t, []string{"channel-9700.test", "channel-9701.test"}, hosts)
 	broken = false
-	time.Sleep(1100 * time.Millisecond)
+	clock.Advance(2 * time.Second)
 
 	send := func(session string, disconnect bool) []string {
 		hosts = nil
@@ -298,6 +334,7 @@ func (w leaveAfterCompleted) Flush() {
 }
 
 func TestResponsesStreamClientDisconnectAfterEndKeepsRules(t *testing.T) {
+	clock := newFakeCooldownClock(t)
 	var hosts []string
 	broken := true
 	router, name, channels := setupResponsesFailoverTest(t, relayRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
@@ -325,12 +362,15 @@ func TestResponsesStreamClientDisconnectAfterEndKeepsRules(t *testing.T) {
 		require.Error(t, ctx.Err(), "客户端在收到结束事件后已断开")
 		return hosts
 	}
+	// 503 属于第 2 类偶发故障：先由另一请求记下首次失败时间，>=3 秒后 stay-on-b 触发冷却并记下降级绑定。
+	require.Equal(t, []string{"channel-9700.test", "channel-9701.test"}, send("pre-fail"))
+	clock.Advance(3 * time.Second)
 	require.Equal(t, []string{"channel-9700.test", "channel-9701.test"}, send("stay-on-b"))
 	// 读完即断开也要记上会话绑定：冷却期内会话粘在换过去的渠道。
 	bound := responsesAffinityChannel(t, name, "stay-on-b")
 	assert.Equal(t, channels[1].Id, bound, "换渠道成功后会话粘到新渠道，读完即断开也要记上")
 	broken = false
-	time.Sleep(4100 * time.Millisecond)
+	clock.Advance(5 * time.Second)
 	assert.Equal(t, []string{"channel-9700.test"}, send("probe-stream"), "冷却到期放一个请求试探")
 	assert.Equal(t, []string{"channel-9700.test"}, send("new-stream"), "试探成功后新会话回到最高优先级")
 	// 降级绑定只保留到主渠道冷却结束（P-000133/P-000135），之后这个会话也回到最高优先级。

@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/cachex"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/samber/hot"
 )
@@ -24,6 +25,14 @@ const (
 	channelSoftCooldownCacheTimeout   = 200 * time.Millisecond
 	ginKeySoftCooldownLogInfo         = "channel_soft_cooldown_log_info"
 
+	// ChannelFailureConfirmWindow 偶发故障需在首次失败后持续达到该时长再失败才冷却渠道或改粘会话。
+	ChannelFailureConfirmWindow = 3 * time.Second
+	// ChannelFailureObservationTTL 首次失败时间记录保留时长。
+	ChannelFailureObservationTTL = 10 * time.Minute
+
+	channelFailureObservationNamespace = "new-api:channel_failure_obs:v1"
+	channelFailureObservationCapacity  = 50_000
+
 	SoftFailoverOutcomeSameRequestSuccess  = "same_request_success"
 	SoftFailoverOutcomeDeferredAfterCommit = "deferred_after_commit"
 	SoftFailoverOutcomeExhausted           = "exhausted"
@@ -33,6 +42,10 @@ const (
 var (
 	channelSoftCooldownCacheOnce sync.Once
 	channelSoftCooldownCache     *cachex.HybridCache[ChannelSoftCooldownEntry]
+
+	channelFailureObservationOnce  sync.Once
+	channelFailureObservationCache *cachex.HybridCache[int64]
+	channelFailureObservationMu    sync.Mutex
 
 	cooldownClockMu sync.RWMutex
 	cooldownClock   = time.Now
@@ -459,4 +472,246 @@ func GetChannelSoftCooldown(c *gin.Context, channelID int, modelName string) (en
 		return ChannelSoftCooldownEntry{}, false
 	}
 	return entry, true
+}
+
+type int64CacheCodec struct{}
+
+func (int64CacheCodec) Encode(v int64) (string, error) { return strconv.FormatInt(v, 10), nil }
+func (int64CacheCodec) Decode(s string) (int64, error) {
+	return strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+}
+
+func getChannelFailureObservationCache() *cachex.HybridCache[int64] {
+	channelFailureObservationOnce.Do(func() {
+		channelFailureObservationCache = cachex.NewHybridCache[int64](cachex.HybridCacheConfig[int64]{
+			Namespace:  cachex.Namespace(channelFailureObservationNamespace),
+			Redis:      common.RDB,
+			RedisCodec: int64CacheCodec{},
+			RedisEnabled: func() bool {
+				return common.RedisEnabled && common.RDB != nil
+			},
+			Memory: func() *hot.HotCache[string, int64] {
+				return hot.NewHotCache[string, int64](hot.LRU, channelFailureObservationCapacity).
+					WithTTL(ChannelFailureObservationTTL).
+					WithJanitor().
+					Build()
+			},
+		})
+	})
+	return channelFailureObservationCache
+}
+
+// 原子记录首次失败时间并判定是否达到持续故障确认窗口：
+// 不存在或已过期则写入当前时间并返回 0；距首次失败不足确认窗口保持原时间并返回 0；
+// 达到确认窗口则删键并返回 1。
+const observeFailureWindowScript = `local current = redis.call('GET', KEYS[1])
+local now_ms = tonumber(ARGV[1])
+local confirm_ms = tonumber(ARGV[2])
+local ttl_ms = tonumber(ARGV[3])
+if current then
+  local first_ms = tonumber(current)
+  if first_ms and (now_ms - first_ms) <= ttl_ms then
+    if (now_ms - first_ms) >= confirm_ms then
+      redis.call('DEL', KEYS[1])
+      return 1
+    end
+    return 0
+  end
+end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ttl_ms)
+return 0`
+
+// 仅当本次成功尝试是在首次失败之后才开始（或记录已过期）时才原子删除，避免旧请求成功清掉新故障记录。
+const clearFailureWindowScript = `local current = redis.call('GET', KEYS[1])
+if not current then return 0 end
+local first_ms = tonumber(current)
+local attempt_ms = tonumber(ARGV[1])
+local now_ms = tonumber(ARGV[2])
+local ttl_ms = tonumber(ARGV[3])
+if not first_ms or attempt_ms > first_ms or (now_ms - first_ms) > ttl_ms then
+  return redis.call('DEL', KEYS[1])
+end
+return 0`
+
+func channelFailureObsKey(channelID int, modelName string) string {
+	return fmt.Sprintf("cm:%d:%s", channelID, modelName)
+}
+
+func affinityFailureObsKey(affinityCacheKey string, channelID int) string {
+	return fmt.Sprintf("ac:%s:%d", affinityCacheKey, channelID)
+}
+
+func observeFailureWindow(c *gin.Context, key string, now time.Time) (bool, error) {
+	ctx, cancel := channelSoftCooldownCacheContext(c)
+	defer cancel()
+	nowMs := now.UnixMilli()
+	confirmMs := ChannelFailureConfirmWindow.Milliseconds()
+	ttlMs := ChannelFailureObservationTTL.Milliseconds()
+
+	cache := getChannelFailureObservationCache()
+	if common.RedisEnabled && common.RDB != nil {
+		n, err := common.RDB.Eval(ctx, observeFailureWindowScript, []string{cache.FullKey(key)}, nowMs, confirmMs, ttlMs).Int()
+		return n == 1, err
+	}
+
+	channelFailureObservationMu.Lock()
+	defer channelFailureObservationMu.Unlock()
+	firstMs, found, err := cache.GetWithContext(ctx, key)
+	if err != nil {
+		return false, err
+	}
+	if found && nowMs-firstMs <= ttlMs {
+		if nowMs-firstMs >= confirmMs {
+			_, _ = cache.DeleteMany([]string{key})
+			return true, nil
+		}
+		return false, nil
+	}
+	if err := cache.SetWithTTLContext(ctx, key, nowMs, ChannelFailureObservationTTL); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func clearFailureWindowOnSuccess(c *gin.Context, key string, attemptStart time.Time) error {
+	reqCtx := context.Background()
+	if c != nil && c.Request != nil {
+		reqCtx = context.WithoutCancel(c.Request.Context())
+	}
+	ctx, cancel := context.WithTimeout(reqCtx, channelSoftCooldownCacheTimeout)
+	defer cancel()
+
+	attemptMs := attemptStart.UnixMilli()
+	nowMs := CooldownNow().UnixMilli()
+	ttlMs := ChannelFailureObservationTTL.Milliseconds()
+	cache := getChannelFailureObservationCache()
+
+	if common.RedisEnabled && common.RDB != nil {
+		fullKey := cache.FullKey(key)
+		raw, err := common.RDB.Get(ctx, fullKey).Result()
+		if errors.Is(err, redis.Nil) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		firstMs, parseErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if parseErr == nil && attemptMs <= firstMs && nowMs-firstMs <= ttlMs {
+			return nil
+		}
+		return common.RDB.Eval(ctx, clearFailureWindowScript, []string{fullKey}, attemptMs, nowMs, ttlMs).Err()
+	}
+
+	channelFailureObservationMu.Lock()
+	defer channelFailureObservationMu.Unlock()
+	firstMs, found, err := cache.GetWithContext(ctx, key)
+	if err != nil || !found {
+		return err
+	}
+	if attemptMs > firstMs || nowMs-firstMs > ttlMs {
+		_, err = cache.DeleteMany([]string{key})
+	}
+	return err
+}
+
+// IsChannelCoolingOrRecoveryProbe 判断本次失败是否发生在恢复试探中或该渠道×模型已在冷却期内（不领试探名额）。
+// 缓存出错（非客户端取消）时返回 active=true，按旧行为立即冷却，避免静默放过。
+func IsChannelCoolingOrRecoveryProbe(c *gin.Context, channelID int, modelName string) (active bool, canceled bool) {
+	if !operation_setting.IsSoftFailureCooldownEnabled() || channelID <= 0 || modelName == "" {
+		return false, false
+	}
+	key := fmt.Sprintf("%d:%s", channelID, modelName)
+	if isRecoveryProbeFor(c, key) {
+		return true, false
+	}
+	if softCooldownCacheCircuitOpen(c) {
+		return false, false
+	}
+	ctx, cancel := channelSoftCooldownCacheContext(c)
+	defer cancel()
+	var (
+		entry ChannelSoftCooldownEntry
+		found bool
+		err   error
+	)
+	if common.RedisEnabled && common.RDB != nil {
+		raw, redisErr := common.RDB.Get(ctx, getChannelSoftCooldownCache().FullKey(key)).Result()
+		if errors.Is(redisErr, redis.Nil) {
+			return false, false
+		}
+		if redisErr != nil {
+			err = redisErr
+		} else {
+			entry, err = (cachex.JSONCodec[ChannelSoftCooldownEntry]{}).Decode(raw)
+			found = err == nil
+		}
+	} else {
+		entry, found, err = getChannelSoftCooldownCache().GetWithContext(ctx, key)
+	}
+	if err != nil {
+		if channelSoftCooldownRequestCanceled(c, err) {
+			return false, true
+		}
+		channelSoftCooldownCacheErrors.WithLabelValues("observe").Inc()
+		common.SysError(fmt.Sprintf("channel cooldown peek failed, falling back to immediate cooldown: err=%v", err))
+		return true, false
+	}
+	return found && entry.ExpiresAt.After(CooldownNow()), false
+}
+
+// ObserveTransientChannelFailure 记录渠道×模型偶发失败；达到持续故障窗口或缓存出错（非客户端取消）时返回 shouldCool=true。
+func ObserveTransientChannelFailure(c *gin.Context, channelID int, modelName string) (shouldCool bool, canceled bool) {
+	if !operation_setting.IsSoftFailureCooldownEnabled() || channelID <= 0 || modelName == "" {
+		return false, false
+	}
+	sustained, err := observeFailureWindow(c, channelFailureObsKey(channelID, modelName), CooldownNow())
+	if err != nil {
+		if channelSoftCooldownRequestCanceled(c, err) {
+			return false, true
+		}
+		channelSoftCooldownCacheErrors.WithLabelValues("observe").Inc()
+		common.SysError(fmt.Sprintf("channel failure observation failed, falling back to immediate cooldown: err=%v", err))
+		return true, false
+	}
+	return sustained, false
+}
+
+// ObserveAffinityChannelFailure 记录会话粘性键×渠道的失败；达到持续故障窗口或缓存出错时返回 shouldClear=true。
+func ObserveAffinityChannelFailure(c *gin.Context, channelID int) (shouldClear bool, hasAffinity bool) {
+	if !operation_setting.IsSoftFailureCooldownEnabled() || channelID <= 0 {
+		return false, false
+	}
+	cacheKey, _, ok := getChannelAffinityContext(c)
+	if !ok || cacheKey == "" {
+		return false, false
+	}
+	sustained, err := observeFailureWindow(c, affinityFailureObsKey(cacheKey, channelID), CooldownNow())
+	if err != nil {
+		if channelSoftCooldownRequestCanceled(c, err) {
+			return false, true
+		}
+		channelSoftCooldownCacheErrors.WithLabelValues("observe").Inc()
+		common.SysError(fmt.Sprintf("affinity failure observation failed, falling back to clear affinity: err=%v", err))
+		return true, true
+	}
+	return sustained, true
+}
+
+// ClearChannelFailureObservationsOnSuccess 尝试成功后按本次尝试开始时间清除对应的首次失败记录；记录不存在时最多一次读。
+func ClearChannelFailureObservationsOnSuccess(c *gin.Context, channelID int, modelName string, attemptStart time.Time) {
+	if !operation_setting.IsSoftFailureCooldownEnabled() || channelID <= 0 {
+		return
+	}
+	if modelName != "" {
+		if err := clearFailureWindowOnSuccess(c, channelFailureObsKey(channelID, modelName), attemptStart); err != nil {
+			channelSoftCooldownCacheErrors.WithLabelValues("observe_clear").Inc()
+			common.SysError(fmt.Sprintf("clear channel failure observation failed: err=%v", err))
+		}
+	}
+	if cacheKey, _, ok := getChannelAffinityContext(c); ok && cacheKey != "" {
+		if err := clearFailureWindowOnSuccess(c, affinityFailureObsKey(cacheKey, channelID), attemptStart); err != nil {
+			channelSoftCooldownCacheErrors.WithLabelValues("observe_clear").Inc()
+			common.SysError(fmt.Sprintf("clear affinity failure observation failed: err=%v", err))
+		}
+	}
 }

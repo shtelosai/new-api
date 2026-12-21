@@ -128,22 +128,34 @@ func runRelayAgainstOpenAIChannels(t *testing.T, format types.RelayFormat, model
 }
 
 func TestRelayRetriesAnyChannelFailureAndCoolsItForChatCompletions(t *testing.T) {
+	clock := newFakeCooldownClock(t)
 	modelName := uniqueRelaySoftCooldownModelName("chat-any-failure")
 	channels := setupRelaySoftCooldownChannels(t, modelName, 2, 3, 5)
 	useOpenAIChannels(t, channels, false)
 
-	w, hosts := runOpenAIRelay(t, modelName, channels[0], false, func(host string) upstreamReply {
+	reply := func(host string) upstreamReply {
 		if host == "channel-9700.test" {
 			return upstreamReply{status: http.StatusBadGateway, body: `{"error":{"message":"The upstream service could not complete the request.","type":"upstream_error"}}`}
 		}
 		return upstreamReply{status: http.StatusOK, body: chatOKBody}
-	})
+	}
+
+	w, hosts := runOpenAIRelay(t, modelName, channels[0], false, reply)
 
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Body.String(), "备用渠道成功")
 	assert.Equal(t, []string{"channel-9700.test", "channel-9701.test"}, hosts)
-	// 坏渠道冷却：其他用户这段时间直接绕开它。
+	// 单条偶发 502 只记首次失败时间，不立即冷却。
 	_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
+	assert.False(t, cooling)
+
+	// 距首次失败 >=3 秒再次失败：确认持续故障并冷却，其他用户绕开它。
+	clock.Advance(3 * time.Second)
+	w2, hosts2 := runOpenAIRelay(t, modelName, channels[0], false, reply)
+	assert.Equal(t, http.StatusOK, w2.Code)
+	assert.Contains(t, w2.Body.String(), "备用渠道成功")
+	assert.Equal(t, []string{"channel-9700.test", "channel-9701.test"}, hosts2)
+	_, cooling = service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
 	assert.True(t, cooling)
 }
 
@@ -182,22 +194,29 @@ func TestRelayRetriesChatStreamWhoseFirstChunkIsAnError(t *testing.T) {
 }
 
 func TestRelayCoolsChannelWhenChatStreamFailsAfterOutput(t *testing.T) {
+	clock := newFakeCooldownClock(t)
 	modelName := uniqueRelaySoftCooldownModelName("chat-stream-late-error")
 	channels := setupRelaySoftCooldownChannels(t, modelName, 2, 3, 5)
 	useOpenAIChannels(t, channels, false)
 	partial := "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n" +
 		"data: {\"error\":{\"message\":\"upstream dropped\",\"type\":\"server_error\"}}\n\n"
 
-	w, hosts := runOpenAIRelay(t, modelName, channels[0], true, func(string) upstreamReply {
+	reply := func(string) upstreamReply {
 		return upstreamReply{status: http.StatusOK, stream: true, body: partial}
-	})
+	}
+	w, hosts := runOpenAIRelay(t, modelName, channels[0], true, reply)
 
-	// 已写出正文不能重来，只试一个渠道；但这个渠道要按故障冷却。客户端收到错误帧而不是成功收尾，才会续写。
+	// 已写出正文不能重来，只试一个渠道；客户端收到错误帧而不是成功收尾，才会续写。单次偶发断流只记时间不立即冷却。
 	assert.Equal(t, []string{"channel-9700.test"}, hosts)
 	assert.Contains(t, w.Body.String(), "写了一半")
 	assert.Contains(t, w.Body.String(), "upstream dropped")
 	assert.NotContains(t, w.Body.String(), "[DONE]")
 	_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
+	assert.False(t, cooling)
+
+	clock.Advance(3 * time.Second)
+	_, _ = runOpenAIRelay(t, modelName, channels[0], true, reply)
+	_, cooling = service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
 	assert.True(t, cooling)
 }
 
@@ -375,25 +394,33 @@ func TestRelayRetriesChatStreamBrokenBeforeOutput(t *testing.T) {
 }
 
 func TestRelayDoesNotFinishChatStreamBrokenAfterOutput(t *testing.T) {
+	clock := newFakeCooldownClock(t)
 	modelName := uniqueRelaySoftCooldownModelName("chat-stream-broken-late")
 	channels := setupRelaySoftCooldownChannels(t, modelName, 2, 3, 5)
 	useOpenAIChannels(t, channels, false)
 	partial := "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n" +
 		"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"又一段\"}}]}\n\n"
 
-	w, hosts := runOpenAIRelay(t, modelName, channels[0], true, func(string) upstreamReply {
+	reply := func(string) upstreamReply {
 		return upstreamReply{status: http.StatusOK, stream: true, body: partial, broken: true}
-	})
+	}
+	w, hosts := runOpenAIRelay(t, modelName, channels[0], true, reply)
 
-	// 出过正文才断：不重来、不补成功收尾，客户端按断流续写；渠道记冷却。
+	// 出过正文才断：不重来、不补成功收尾，客户端按断流续写；持续断流（>=3s）后渠道记冷却。
 	assert.Equal(t, []string{"channel-9700.test"}, hosts)
 	assert.Contains(t, w.Body.String(), "写了一半")
 	assert.NotContains(t, w.Body.String(), "[DONE]")
 	_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
+	assert.False(t, cooling)
+
+	clock.Advance(3 * time.Second)
+	_, _ = runOpenAIRelay(t, modelName, channels[0], true, reply)
+	_, cooling = service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
 	assert.True(t, cooling)
 }
 
 func TestRelayTreatsChatStreamWithoutFinishAsBroken(t *testing.T) {
+	clock := newFakeCooldownClock(t)
 	modelName := uniqueRelaySoftCooldownModelName("chat-stream-no-finish")
 	channels := setupRelaySoftCooldownChannels(t, modelName, 2, 3, 5)
 	useOpenAIChannels(t, channels, false)
@@ -401,9 +428,10 @@ func TestRelayTreatsChatStreamWithoutFinishAsBroken(t *testing.T) {
 	noFinish := "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n" +
 		"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"最后一段\"}}]}\n\n"
 
-	w, hosts := runOpenAIRelay(t, modelName, channels[0], true, func(string) upstreamReply {
+	reply := func(string) upstreamReply {
 		return upstreamReply{status: http.StatusOK, stream: true, body: noFinish}
-	})
+	}
+	w, hosts := runOpenAIRelay(t, modelName, channels[0], true, reply)
 
 	assert.Equal(t, []string{"channel-9700.test"}, hosts)
 	// 最后一段照样发出去，接着是客户端认得的断流错误帧，没有成功收尾。
@@ -411,6 +439,11 @@ func TestRelayTreatsChatStreamWithoutFinishAsBroken(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "upstream_stream_error")
 	assert.NotContains(t, w.Body.String(), "[DONE]")
 	_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
+	assert.False(t, cooling)
+
+	clock.Advance(3 * time.Second)
+	_, _ = runOpenAIRelay(t, modelName, channels[0], true, reply)
+	_, cooling = service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
 	assert.True(t, cooling)
 }
 

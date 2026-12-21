@@ -68,6 +68,44 @@ var upstreamRequestRejectionFragments = []string{
 	"在这段对话里拒绝了回答",
 }
 
+// 上游瞬时拥挤（如 sub2api 用户并发打满或排队满）：不代表渠道坏了，不冷却渠道、不计连续失败次数。
+var upstreamCongestionFragments = []string{
+	"concurrency limit exceeded for",
+	"too many pending requests",
+}
+
+// IsUpstreamCongestionError 判断错误是否属于上游瞬时拥挤（第 1 类）。
+func IsUpstreamCongestionError(err *types.NewAPIError) bool {
+	if err == nil || err.GetErrorType() == types.ErrorTypeNewAPIError {
+		return false
+	}
+	oai := err.ToOpenAIError()
+	for _, code := range []string{
+		normalizeModelHealthText(openAIErrorCodeToString(oai.Code)),
+		normalizeModelHealthText(oai.Type),
+		normalizeModelHealthText(string(err.GetErrorCode())),
+	} {
+		if code == "gateway_concurrency_limit" || code == "gateway_queue_full" {
+			return true
+		}
+	}
+	text := normalizeModelHealthText(strings.Join([]string{oai.Message, err.Error()}, " "))
+	return containsAnyModelHealthFragment(text, upstreamCongestionFragments)
+}
+
+// IsTransientChannelFailure 判断可切换的渠道侧故障是否属于偶发类（第 2 类）：
+// 非硬故障、非配置错误、非真 429、非拥挤（主要是 5xx、连接失败、流中断）。
+func IsTransientChannelFailure(err *types.NewAPIError) bool {
+	if !IsChannelSideFailure(err) || IsUpstreamRequestRejection(err) || IsUpstreamCongestionError(err) || IsHardChannelFailure(err) || types.IsChannelError(err) {
+		return false
+	}
+	if err.StatusCode == http.StatusTooManyRequests {
+		return false
+	}
+	oai := err.ToOpenAIError()
+	return classifyChannelSoftCooldownError(err.StatusCode, oai.Type) != "rate_limit"
+}
+
 var aliyunDataInspectionMessagePattern = regexp.MustCompile(`^(input|output)( [a-z]+)? data may contain inappropriate content`)
 
 func isAliyunDataInspectionRejection(err *types.NewAPIError) bool {

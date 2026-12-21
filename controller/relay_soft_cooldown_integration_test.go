@@ -392,11 +392,25 @@ func TestRelayCountsSuccessAfterCoolingAffinityIsCleared(t *testing.T) {
 }
 
 func TestDistributeRelaySoftFailureFailoverRebindsAffinity(t *testing.T) {
+	clock := newFakeCooldownClock(t)
 	modelName := uniqueRelaySoftCooldownModelName("claude-full-soft-failover")
 	affinityKey := "full-soft-failover"
 	channels := setupRelaySoftCooldownChannels(t, modelName, 2, 3, 5)
 	configureClaudeAffinityForRelayTest(t)
 	seedClaudeAffinityForRelayTest(t, modelName, affinityKey, channels[0].Id)
+
+	// 529 属于第 2 类偶发故障：先由其他请求记下首次失败时间，3 秒后再失败即确认持续故障并立即冷却改粘。
+	wInit, _, _ := runClaudeRelayThroughDistribute(t, modelName, "other-session-init", "", func(host string) int {
+		if host == "channel-9700.test" {
+			return 529
+		}
+		return http.StatusOK
+	})
+	require.Equal(t, http.StatusOK, wInit.Code)
+	_, coolingBefore := service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
+	require.False(t, coolingBefore)
+	clock.Advance(3 * time.Second)
+
 	appliedBefore := gatheredCounterValue(t, "newapi_channel_soft_cooldown_applied_total", map[string]string{
 		"channel_id":  "9700",
 		"error_class": "overloaded",
