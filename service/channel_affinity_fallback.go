@@ -122,6 +122,16 @@ func RecordAffinityUncooledFallbackCandidate(c *gin.Context, channelID int, mode
 	}))
 }
 
+// HasAffinityUncooledFallbackCandidate 判断本请求是否将指定渠道×模型记为未冷却降级候选。
+func HasAffinityUncooledFallbackCandidate(c *gin.Context, channelID int, modelName string) bool {
+	for _, item := range affinityCoolingCandidates(c) {
+		if item.ChannelID == channelID && item.ModelName == modelName && item.UncooledFallback {
+			return true
+		}
+	}
+	return false
+}
+
 func affinityCoolingCandidates(c *gin.Context) []affinityCoolingCandidate {
 	if c == nil {
 		return nil
@@ -178,6 +188,16 @@ func newFallbackDeadline(c *gin.Context, boundChannelID int, now time.Time) (tim
 	if !ok {
 		return time.Time{}, false
 	}
+	fallbackDuration := time.Duration(operation_setting.GetSoftFailureCooldownSeconds()) * time.Second
+	// 只要候选里有未冷却的高优先级渠道，期限就按 now + 冷却时长，不被其他已过期候选拉短。
+	for _, item := range candidates {
+		if item.ChannelID == boundChannelID || !item.UncooledFallback {
+			continue
+		}
+		if priority, ok := affinityChannelPriority(item.ChannelID); ok && priority > boundPriority {
+			return now.Add(fallbackDuration), true
+		}
+	}
 	var deadline time.Time
 	found := false
 	for _, item := range candidates {
@@ -189,8 +209,8 @@ func newFallbackDeadline(c *gin.Context, boundChannelID int, now time.Time) (tim
 			continue
 		}
 		var expiresAt time.Time
-		if item.UncooledFallback || softCooldownCacheCircuitOpen(c) {
-			expiresAt = now.Add(time.Duration(operation_setting.GetSoftFailureCooldownSeconds()) * time.Second)
+		if softCooldownCacheCircuitOpen(c) {
+			expiresAt = now.Add(fallbackDuration)
 		} else {
 			var cooling bool
 			var err error
@@ -199,7 +219,7 @@ func newFallbackDeadline(c *gin.Context, boundChannelID int, now time.Time) (tim
 				recordSoftCooldownCacheAccessForLog(c, true)
 				channelSoftCooldownCacheErrors.WithLabelValues("affinity_fallback_get").Inc()
 				// 读不到就按冷却时长兜底：宁可早点回去试，也不绑满完整 TTL。
-				expiresAt, cooling = now.Add(time.Duration(operation_setting.GetSoftFailureCooldownSeconds())*time.Second), true
+				expiresAt, cooling = now.Add(fallbackDuration), true
 			}
 			if !cooling {
 				expiresAt = now

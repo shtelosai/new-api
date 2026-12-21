@@ -123,6 +123,7 @@ if current then
 end
 local value = string.gsub(ARGV[1], '"strikes":%-1', '"strikes":' .. strikes)
 redis.call('SET', KEYS[1], value, 'PX', ARGV[4])
+if KEYS[2] and KEYS[2] ~= '' then redis.call('DEL', KEYS[2]) end
 return strikes`
 
 // nextCooldownStrikes 冷却期内再失败沿用次数；到期后或本请求就是放行的试探，失败才算新的一次。
@@ -398,6 +399,9 @@ func RecordChannelFailureCooldown(c *gin.Context, channelID int, modelName strin
 		return 0
 	}
 	if softCooldownCacheCircuitOpen(c) {
+		if c == nil || c.Request == nil || c.Request.Context().Err() == nil {
+			recordAffinityCoolingCandidate(c, channelID, modelName)
+		}
 		return 0
 	}
 
@@ -430,7 +434,8 @@ func RecordChannelFailureCooldown(c *gin.Context, channelID int, modelName strin
 			if probing {
 				probeFlag = "1"
 			}
-			entry.Strikes, err = common.RDB.Eval(ctx, recordCooldownStrikesScript, []string{getChannelSoftCooldownCache().FullKey(key)},
+			entry.Strikes, err = common.RDB.Eval(ctx, recordCooldownStrikesScript,
+				[]string{getChannelSoftCooldownCache().FullKey(key), getChannelFailureObservationCache().FullKey(key)},
 				raw, now.UnixMilli(), probeFlag, cacheTTL.Milliseconds()).Int()
 		}
 	} else {
@@ -443,10 +448,16 @@ func RecordChannelFailureCooldown(c *gin.Context, channelID int, modelName strin
 		}
 		err = getChannelSoftCooldownCache().SetWithTTLContext(ctx, key, entry, cacheTTL)
 		responsesRecoveryMutex.Unlock()
+		if err == nil {
+			channelFailureObservationMu.Lock()
+			_, _ = getChannelFailureObservationCache().DeleteMany([]string{key})
+			channelFailureObservationMu.Unlock()
+		}
 	}
 	if err != nil && channelSoftCooldownRequestCanceled(c, err) {
 		return 0
 	}
+	recordAffinityCoolingCandidate(c, channelID, modelName)
 	recordSoftCooldownAppliedForLog(c, seconds, errorClass, err != nil)
 	if err != nil {
 		channelSoftCooldownCacheErrors.WithLabelValues("set").Inc()
@@ -454,7 +465,6 @@ func RecordChannelFailureCooldown(c *gin.Context, channelID int, modelName strin
 		return 0
 	}
 	channelSoftCooldownApplied.WithLabelValues(strconv.Itoa(channelID), errorClass).Inc()
-	recordAffinityCoolingCandidate(c, channelID, modelName)
 	return entry.Strikes
 }
 

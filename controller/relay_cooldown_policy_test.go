@@ -1616,38 +1616,68 @@ func TestCooldownPolicyPrimaryCongestionBackup1RateLimitBackup2Slow65sKeepsBacku
 	assert.Equal(t, []string{"primary"}, env.takeHits(), "61 秒降级到期后应回到主渠道")
 }
 
-// 4. Redis 瞬断（写冷却出错/熔断）后在收尾前恢复：仍记入降级候选并按熔断兜底时长写降级绑定，61 秒后回主，不得永久粘死备用。
+// 4. Redis 瞬断（写冷却出错或已熔断）后在收尾前恢复：仍记入降级候选并按熔断兜底时长写降级绑定，61 秒后回主，不得永久粘死备用。
 func TestCooldownPolicyRedisBlipDuringCooldownWriteStillUsesFallbackAndReturnsAfter61s(t *testing.T) {
-	env := newCooldownPolicyEnv(t, "policy-redis-blip-recover", 2, 5, false)
-	mr, _ := useMiniRedisForCooldownPolicyTest(t)
+	t.Run("blip_during_cooldown_write", func(t *testing.T) {
+		env := newCooldownPolicyEnv(t, "policy-redis-blip-write", 2, 5, false)
+		mr, _ := useMiniRedisForCooldownPolicyTest(t)
 
-	require.Equal(t, http.StatusOK, env.sendChat("conv-redis-blip", false).Code)
-	require.Equal(t, []string{"primary"}, env.takeHits())
+		require.Equal(t, http.StatusOK, env.sendChat("conv-redis-blip", false).Code)
+		require.Equal(t, []string{"primary"}, env.takeHits())
 
-	// 主渠道真 429；模拟 Redis 在本次请求前期故障，备用成功前 Redis 恢复。
-	mr.SetError("ERR transient redis outage")
-	env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
-		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "real 429 during redis blip")
+		// 模拟选路拿到原粘性后 Redis 瞬断导致写冷却失败，备用成功前 Redis 恢复。
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+			mr.SetError("ERR transient redis outage")
+			writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "real 429 during redis blip")
+		})
+		env.setBackup(func(w http.ResponseWriter, _ *http.Request) {
+			mr.SetError("")
+			writeOpenAIChatOK(w, "备用渠道成功")
+		})
+
+		w := env.sendChat("conv-redis-blip", false)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, []string{"primary", "backup"}, env.takeHits())
+
+		env.setPrimary(nil)
+		env.setBackup(nil)
+		env.clock.Advance(10 * time.Second)
+		require.Equal(t, http.StatusOK, env.sendChat("conv-redis-blip", false).Code)
+		assert.Equal(t, []string{"backup"}, env.takeHits())
+
+		env.clock.Advance(51 * time.Second)
+		require.Equal(t, http.StatusOK, env.sendChat("conv-redis-blip", false).Code)
+		assert.Equal(t, []string{"primary"}, env.takeHits(), "Redis 写冷却瞬断恢复后降级绑定应在 61 秒后到期回主渠道")
 	})
-	env.setBackup(func(w http.ResponseWriter, _ *http.Request) {
-		mr.SetError("")
-		writeOpenAIChatOK(w, "备用渠道成功")
+
+	t.Run("circuit_already_open_before_cooldown_write", func(t *testing.T) {
+		env := newCooldownPolicyEnv(t, "policy-redis-blip-circuit", 2, 5, false)
+		mr, _ := useMiniRedisForCooldownPolicyTest(t)
+
+		// 新会话在选路查冷却阶段即触发 Redis 熔断，写冷却时提前返回，备用成功前 Redis 恢复。
+		mr.SetError("ERR transient redis outage")
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+			writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "real 429 while circuit open")
+		})
+		env.setBackup(func(w http.ResponseWriter, _ *http.Request) {
+			mr.SetError("")
+			writeOpenAIChatOK(w, "备用渠道成功")
+		})
+
+		w := env.sendChat("conv-redis-circuit-new", false)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, []string{"primary", "backup"}, env.takeHits())
+
+		env.setPrimary(nil)
+		env.setBackup(nil)
+		env.clock.Advance(10 * time.Second)
+		require.Equal(t, http.StatusOK, env.sendChat("conv-redis-circuit-new", false).Code)
+		assert.Equal(t, []string{"backup"}, env.takeHits())
+
+		env.clock.Advance(51 * time.Second)
+		require.Equal(t, http.StatusOK, env.sendChat("conv-redis-circuit-new", false).Code)
+		assert.Equal(t, []string{"primary"}, env.takeHits(), "已熔断时漏记候选会导致普通绑定粘死在备用，61 秒后应回到主渠道")
 	})
-
-	w := env.sendChat("conv-redis-blip", false)
-	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	assert.Equal(t, []string{"primary", "backup"}, env.takeHits())
-
-	// Redis 与主渠道均已恢复：60 秒内走备用，61 秒后必须回主渠道，不能写成普通绑定粘死在备用
-	env.setPrimary(nil)
-	env.setBackup(nil)
-	env.clock.Advance(10 * time.Second)
-	require.Equal(t, http.StatusOK, env.sendChat("conv-redis-blip", false).Code)
-	assert.Equal(t, []string{"backup"}, env.takeHits())
-
-	env.clock.Advance(51 * time.Second)
-	require.Equal(t, http.StatusOK, env.sendChat("conv-redis-blip", false).Code)
-	assert.Equal(t, []string{"primary"}, env.takeHits(), "Redis 瞬断恢复后降级绑定应在 61 秒后到期回主渠道")
 }
 
 // 5. 旧观察记录跨冷却：先偶发 500 留下观察记录，1 秒后真 429 触发 60 秒冷却；冷却到期恢复后再遇单条 500，不得借旧记录立刻再冷却。

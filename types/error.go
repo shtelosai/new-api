@@ -20,6 +20,7 @@ type OpenAIError struct {
 
 type ClaudeError struct {
 	Type    string `json:"type,omitempty"`
+	Code    string `json:"code,omitempty"`
 	Message string `json:"message,omitempty"`
 }
 
@@ -360,12 +361,16 @@ func WithClaudeError(claudeError ClaudeError, statusCode int, ops ...NewAPIError
 	if claudeError.Type == "" {
 		claudeError.Type = "upstream_error"
 	}
+	errCode := claudeError.Code
+	if errCode == "" {
+		errCode = claudeError.Type
+	}
 	e := &NewAPIError{
 		RelayError: claudeError,
 		errorType:  ErrorTypeClaudeError,
 		StatusCode: statusCode,
 		Err:        errors.New(claudeError.Message),
-		errorCode:  ErrorCode(claudeError.Type),
+		errorCode:  ErrorCode(errCode),
 	}
 	for _, op := range ops {
 		op(e)

@@ -432,6 +432,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				streamErr := types.NewOpenAIError(errors.New("upstream stream failed after output"), types.ErrorCodeBadResponse, http.StatusBadGateway)
 				strikes := recordChannelSoftCooldownForRelay(c, relayFormat, relayInfo, channel.Id, relayInfo.OriginModelName, streamErr)
 				disableChannelModelAfterFailure(c, channel, relayInfo.OriginModelName, streamErr, strikes)
+				recordChannelSoftFailoverTerminalOutcome(c, true)
+				if strikes == 0 && service.HasAffinityUncooledFallbackCandidate(c, channel.Id, relayInfo.OriginModelName) {
+					// 已写出内容不能重发；偶发未冷却时排除当前渠道选出下一个可用渠道，写入降级绑定供下一轮绕开。
+					retryParam.ExcludeChannel(channel.Id)
+					common.SetContextKey(c, constant.ContextKeyCoolingFallbackUsed, true)
+					if nextChannel, _, err := service.CacheGetRandomSatisfiedChannel(retryParam); err == nil && nextChannel != nil && nextChannel.Id != channel.Id {
+						service.RecordChannelAffinityFallback(c, nextChannel.Id)
+					}
+				}
 			}
 			if !failedAfterCommit && relayUpstreamFinished(c, relayInfo) {
 				common.SetContextKey(c, constant.ContextKeyTworkRelaySucceeded, true)

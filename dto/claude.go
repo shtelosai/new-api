@@ -548,6 +548,11 @@ func (c *ClaudeResponse) GetClaudeError() *types.ClaudeError {
 		if errType, ok := err["type"].(string); ok {
 			claudeErr.Type = errType
 		}
+		if errCode, ok := err["code"].(string); ok {
+			claudeErr.Code = errCode
+		} else if err["code"] != nil {
+			claudeErr.Code = fmt.Sprint(err["code"])
+		}
 		if errMsg, ok := err["message"].(string); ok {
 			claudeErr.Message = errMsg
 		}

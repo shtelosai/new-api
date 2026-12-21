@@ -749,6 +749,22 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 			channelID = successChannelID
 		}
 	}
+	recordChannelAffinityWithID(c, channelID, setting)
+}
+
+// RecordChannelAffinityFallback 显式为指定备用渠道写入降级绑定（不按 SwitchOnSuccess 回退到当前失败渠道）。
+func RecordChannelAffinityFallback(c *gin.Context, channelID int) {
+	if channelID <= 0 {
+		return
+	}
+	setting := operation_setting.GetChannelAffinitySetting()
+	if setting == nil || !setting.Enabled {
+		return
+	}
+	recordChannelAffinityWithID(c, channelID, setting)
+}
+
+func recordChannelAffinityWithID(c *gin.Context, channelID int, setting *operation_setting.ChannelAffinitySetting) {
 	cacheKey, ttlSeconds, ok := getChannelAffinityContext(c)
 	if !ok {
 		return
