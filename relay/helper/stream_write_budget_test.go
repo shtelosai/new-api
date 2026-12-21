@@ -55,11 +55,10 @@ func TestSetEventStreamHeadersBoundsStreamWritesByBudget(t *testing.T) {
 	assert.Contains(t, recorder.Body.String(), "data: AAAA")
 }
 
-type outerResponseWriter struct {
+// nonUnwrappingResponseWriter 模拟没有 Unwrap 方法的外层 gin.ResponseWriter。
+type nonUnwrappingResponseWriter struct {
 	gin.ResponseWriter
 }
-
-func (w *outerResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func TestPingBytesWrittenAndEventStreamHeadersSet(t *testing.T) {
 	t.Run("未设 SSE 头时不统计心跳字节", func(t *testing.T) {
@@ -70,7 +69,7 @@ func TestPingBytesWrittenAndEventStreamHeadersSet(t *testing.T) {
 		assert.Equal(t, int64(0), PingBytesWritten(c))
 	})
 
-	t.Run("多次心跳累计且穿透外层 Unwrap", func(t *testing.T) {
+	t.Run("外层包无 Unwrap 的 ResponseWriter 时仍累计心跳字节", func(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 		SetEventStreamHeaders(c)
@@ -79,8 +78,8 @@ func TestPingBytesWrittenAndEventStreamHeadersSet(t *testing.T) {
 		require.NoError(t, PingData(c))
 		assert.Equal(t, int64(len(": PING\n\n")), PingBytesWritten(c))
 
-		// 模拟外层中间件继续包装 c.Writer。
-		c.Writer = &outerResponseWriter{ResponseWriter: c.Writer}
+		// 外层再包一层不实现 Unwrap 的 ResponseWriter，计数不依赖 writer 链。
+		c.Writer = &nonUnwrappingResponseWriter{ResponseWriter: c.Writer}
 		require.NoError(t, PingData(c))
 		assert.Equal(t, int64(2*len(": PING\n\n")), PingBytesWritten(c))
 		assert.Equal(t, 2*len(": PING\n\n"), c.Writer.Size())

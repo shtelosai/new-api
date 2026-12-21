@@ -336,6 +336,7 @@ func TestStreamErrorAfterHeartbeatOpenAIChat400(t *testing.T) {
 	assert.Contains(t, raw, ": PING\n\n")
 	frames := assertValidSSEFrames(t, raw)
 	require.Len(t, frames, 1)
+	assert.Empty(t, frames[0].event, "OpenAI chat 错误帧不应带 event 名")
 
 	var payload struct {
 		Error struct {
@@ -348,6 +349,88 @@ func TestStreamErrorAfterHeartbeatOpenAIChat400(t *testing.T) {
 	assert.Equal(t, "invalid_request_error", payload.Error.Type)
 	assert.Equal(t, "invalid_messages", payload.Error.Code)
 	assert.Contains(t, payload.Error.Message, "invalid messages")
+}
+
+func TestStreamErrorAfterHeartbeatOpenAIChatFailover503ToSuccess(t *testing.T) {
+	modelName := uniqueRelaySoftCooldownModelName("openai-chat-hb-failover-503")
+	channels := setupRelaySoftCooldownChannels(t, modelName, 2, 3, 5)
+	useOpenAIChannels(t, channels, false)
+
+	w, hosts := runStreamRelayWithHeartbeat(t, types.RelayFormatOpenAI, modelName, channels[0], nil, func(c *gin.Context, host string, _ int) upstreamReply {
+		require.NoError(t, helper.PingData(c))
+		if host == "channel-9700.test" {
+			return upstreamReply{
+				status: http.StatusServiceUnavailable,
+				body:   `{"error":{"message":"upstream chat 503","type":"server_error"}}`,
+			}
+		}
+		return upstreamReply{status: http.StatusOK, stream: true, body: chatOKStream}
+	})
+
+	assert.Equal(t, []string{"channel-9700.test", "channel-9701.test"}, hosts, "只发过心跳的 503 应换渠道")
+	_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
+	assert.True(t, cooling)
+
+	raw := w.Body.String()
+	assert.Contains(t, raw, ": PING\n\n")
+	assert.Contains(t, raw, "备用渠道")
+	assert.Contains(t, raw, "成功")
+	assert.NotContains(t, raw, "upstream chat 503")
+	frames := assertValidSSEFrames(t, raw)
+	require.NotEmpty(t, frames)
+}
+
+func TestStreamErrorAfterHeartbeatOpenAIChatAll503ReturnsFriendlySSE(t *testing.T) {
+	modelName := uniqueRelaySoftCooldownModelName("openai-chat-hb-all-503")
+	channels := setupRelaySoftCooldownChannels(t, modelName, 2, 3, 5)
+	useOpenAIChannels(t, channels, false)
+
+	w, hosts := runStreamRelayWithHeartbeat(t, types.RelayFormatOpenAI, modelName, channels[0], nil, func(c *gin.Context, _ string, _ int) upstreamReply {
+		require.NoError(t, helper.PingData(c))
+		return upstreamReply{
+			status: http.StatusServiceUnavailable,
+			body:   `{"error":{"message":"secret upstream chat failure","type":"server_error"}}`,
+		}
+	})
+
+	assert.Equal(t, []string{"channel-9700.test", "channel-9701.test"}, hosts)
+	raw := w.Body.String()
+	assert.Contains(t, raw, ": PING\n\n")
+	assert.NotContains(t, raw, "secret upstream chat failure", "渠道耗尽时不应透传上游原文")
+	frames := assertValidSSEFrames(t, raw)
+	require.Len(t, frames, 1)
+	assert.Empty(t, frames[0].event, "OpenAI chat 错误帧不应带 event 名")
+
+	var payload struct {
+		Error struct {
+			Type    string `json:"type"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(frames[0].data), &payload))
+	assert.Equal(t, string(types.ErrorCodeUpstreamUnavailable), payload.Error.Type)
+	assert.Contains(t, payload.Error.Message, service.UpstreamUnavailableMessage)
+}
+
+// nonUnwrappingGinWriter 模拟没有 Unwrap 方法的外层 gin.ResponseWriter。
+type nonUnwrappingGinWriter struct {
+	gin.ResponseWriter
+}
+
+func TestRelayOutputCommittedWithNonUnwrappingOuterWriter(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	helper.SetEventStreamHeaders(c)
+	// 外层包无 Unwrap 的 writer 后，只写过心跳仍视为未提交。
+	c.Writer = &nonUnwrappingGinWriter{ResponseWriter: c.Writer}
+
+	require.NoError(t, helper.PingData(c))
+	assert.False(t, relayOutputCommitted(c))
+
+	_, err := c.Writer.Write([]byte("data: partial\n\n"))
+	require.NoError(t, err)
+	assert.True(t, relayOutputCommitted(c))
 }
 
 func TestStreamErrorAfterHeartbeatResponses400(t *testing.T) {

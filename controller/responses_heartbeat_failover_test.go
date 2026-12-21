@@ -213,16 +213,18 @@ func TestResponsesHeartbeatRetryHonorsBoundaries(t *testing.T) {
 		{name: "指定渠道"},
 		{name: "令牌指定渠道"},
 		{name: "显式渠道"},
-		{name: "压缩请求"},
+		// 96a061d77 起心跳前失败已允许换渠道，仅写出心跳时保持一致。
+		{name: "压缩请求仅心跳时允许换渠道", wantRetry: true},
 		{name: "客户端取消"},
 		{name: "重试预算耗尽"},
-		{name: "旧版有状态请求"},
+		{name: "旧版有状态请求仅心跳时允许换渠道", wantRetry: true},
 		{name: "鉴权错误沿用原有重试配置", wantRetry: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 			common.SetContextKey(c, constant.ContextKeyTworkRoutePolicy, model.TworkRoutePolicy{ModelRoute: true, WireAPI: "responses"})
+			helper.SetEventStreamHeaders(c)
 			require.NoError(t, helper.PingData(c))
 			err := types.WithOpenAIError(types.OpenAIError{Type: "rate_limit_error", Code: "gateway_concurrency_limit", Message: "Concurrency limit exceeded for user, please retry later"}, http.StatusTooManyRequests)
 			budget := 2
@@ -235,7 +237,7 @@ func TestResponsesHeartbeatRetryHonorsBoundaries(t *testing.T) {
 				common.SetContextKey(c, constant.ContextKeyTokenSpecificChannelId, 181)
 			case "显式渠道":
 				common.SetContextKey(c, constant.ContextKeyTworkExplicitChannelRoute, true)
-			case "压缩请求":
+			case "压缩请求仅心跳时允许换渠道":
 				c.Request.URL.Path = "/v1/responses/compact"
 			case "客户端取消":
 				ctx, cancel := context.WithCancel(c.Request.Context())
@@ -243,7 +245,7 @@ func TestResponsesHeartbeatRetryHonorsBoundaries(t *testing.T) {
 				c.Request = c.Request.WithContext(ctx)
 			case "重试预算耗尽":
 				budget = 0
-			case "旧版有状态请求":
+			case "旧版有状态请求仅心跳时允许换渠道":
 				common.SetContextKey(c, constant.ContextKeyTworkRoutePolicy, model.TworkRoutePolicy{})
 			case "鉴权错误沿用原有重试配置":
 				// 现有状态码配置允许重试 401；心跳不能改变这项已有策略。

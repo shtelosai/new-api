@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -56,7 +57,10 @@ func requestContextDone(c *gin.Context) bool {
 	return c != nil && c.Request != nil && c.Request.Context().Err() != nil
 }
 
-const eventStreamHeadersSetKey = "event_stream_headers_set"
+const (
+	eventStreamHeadersSetKey = "event_stream_headers_set"
+	pingBytesWrittenKey      = "event_stream_ping_bytes"
+)
 
 // EventStreamHeadersSet 判断本请求是否已设置过 SSE 响应头。
 func EventStreamHeadersSet(c *gin.Context) bool {
@@ -66,14 +70,28 @@ func EventStreamHeadersSet(c *gin.Context) bool {
 	return c.GetBool(eventStreamHeadersSetKey)
 }
 
+// PingBytesWritten 返回本请求累计写入的心跳字节数；未设 SSE 头时返回 0。
+func PingBytesWritten(c *gin.Context) int64 {
+	if c == nil {
+		return 0
+	}
+	if value, ok := c.Get(pingBytesWrittenKey); ok {
+		if counter, ok := value.(*atomic.Int64); ok && counter != nil {
+			return counter.Load()
+		}
+	}
+	return 0
+}
+
 func SetEventStreamHeaders(c *gin.Context) {
 	// 检查是否已经设置过头部
 	if EventStreamHeadersSet(c) {
 		return
 	}
 
-	// 设置标志，表示头部已经设置过
+	// 设置标志，表示头部已经设置过；心跳字节计数跨重试保留。
 	c.Set(eventStreamHeadersSetKey, true)
+	c.Set(pingBytesWrittenKey, &atomic.Int64{})
 
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	c.Writer.Header().Set("Cache-Control", "no-cache")
@@ -154,8 +172,10 @@ func PingData(c *gin.Context) error {
 
 	n, err := c.Writer.Write([]byte(": PING\n\n"))
 	if n > 0 {
-		if sw := findStreamResponseWriter(c.Writer); sw != nil {
-			sw.pingBytes.Add(int64(n))
+		if value, ok := c.Get(pingBytesWrittenKey); ok {
+			if counter, ok := value.(*atomic.Int64); ok && counter != nil {
+				counter.Add(int64(n))
+			}
 		}
 	}
 	if err != nil {
