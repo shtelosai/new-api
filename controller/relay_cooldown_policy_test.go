@@ -59,15 +59,21 @@ type cooldownPolicyEnv struct {
 	router    *gin.Engine
 	clock     *fakeCooldownClock
 
-	mu           sync.Mutex
-	hits         []string
-	waitDurs     []time.Duration
-	lastGinCtx   *gin.Context
-	primaryFn  func(w http.ResponseWriter, r *http.Request)
-	backupFn   func(w http.ResponseWriter, r *http.Request)
+	mu             sync.Mutex
+	hits           []string
+	waitDurs       []time.Duration
+	lastGinCtx     *gin.Context
+	lastAdminInfo  map[string]interface{}
+	lastUseChannel []string
+	channelFns     []func(w http.ResponseWriter, r *http.Request)
 }
 
 func newCooldownPolicyEnv(t *testing.T, modelPrefix string, retryTimes int, maxAttempts int, autoBan bool) *cooldownPolicyEnv {
+	t.Helper()
+	return newCooldownPolicyEnvWithCount(t, modelPrefix, 2, retryTimes, maxAttempts, autoBan)
+}
+
+func newCooldownPolicyEnvWithCount(t *testing.T, modelPrefix string, channelCount int, retryTimes int, maxAttempts int, autoBan bool) *cooldownPolicyEnv {
 	t.Helper()
 	require.NoError(t, i18n.Init())
 	service.InitTokenEncoders()
@@ -76,16 +82,17 @@ func newCooldownPolicyEnv(t *testing.T, modelPrefix string, retryTimes int, maxA
 	t.Cleanup(func() { constant.StreamingTimeout = prevTimeout })
 
 	modelName := uniqueRelaySoftCooldownModelName(modelPrefix)
-	channels := setupRelaySoftCooldownChannels(t, modelName, 2, retryTimes, maxAttempts)
+	channels := setupRelaySoftCooldownChannels(t, modelName, channelCount, retryTimes, maxAttempts)
 	require.NoError(t, model.DB.AutoMigrate(&model.User{}))
 	useOpenAIChannels(t, channels, autoBan)
 	operation_setting.GetChannelHealthSetting().SoftFailureCooldownSeconds = 60
 
 	env := &cooldownPolicyEnv{
-		t:         t,
-		modelName: modelName,
-		channels:  channels,
-		clock:     newFakeCooldownClock(t),
+		t:          t,
+		modelName:  modelName,
+		channels:   channels,
+		clock:      newFakeCooldownClock(t),
+		channelFns: make([]func(w http.ResponseWriter, r *http.Request), channelCount),
 	}
 
 	origWait := sameChannelRetryWait
@@ -101,37 +108,46 @@ func newCooldownPolicyEnv(t *testing.T, modelPrefix string, retryTimes int, maxA
 	}
 	t.Cleanup(func() { sameChannelRetryWait = origWait })
 
-	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		env.recordHit("primary")
-		env.mu.Lock()
-		fn := env.primaryFn
-		env.mu.Unlock()
-		if fn != nil {
-			fn(w, r)
-			return
+	channelLabel := func(idx int) string {
+		switch idx {
+		case 0:
+			return "primary"
+		case 1:
+			return "backup"
+		default:
+			return fmt.Sprintf("backup%d", idx)
 		}
-		writeOpenAIChatOK(w, "主渠道成功")
-	}))
-	backupSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		env.recordHit("backup")
-		env.mu.Lock()
-		fn := env.backupFn
-		env.mu.Unlock()
-		if fn != nil {
-			fn(w, r)
-			return
+	}
+	defaultReply := func(idx int) string {
+		switch idx {
+		case 0:
+			return "主渠道成功"
+		case 1:
+			return "备用渠道成功"
+		default:
+			return fmt.Sprintf("备用渠道%d成功", idx)
 		}
-		writeOpenAIChatOK(w, "备用渠道成功")
-	}))
-	t.Cleanup(func() {
-		primarySrv.Close()
-		backupSrv.Close()
-	})
+	}
 
-	channels[0].BaseURL = &primarySrv.URL
-	channels[1].BaseURL = &backupSrv.URL
-	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", channels[0].Id).Update("base_url", primarySrv.URL).Error)
-	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", channels[1].Id).Update("base_url", backupSrv.URL).Error)
+	for i := 0; i < channelCount; i++ {
+		idx := i
+		label := channelLabel(idx)
+		replyText := defaultReply(idx)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			env.recordHit(label)
+			env.mu.Lock()
+			fn := env.channelFns[idx]
+			env.mu.Unlock()
+			if fn != nil {
+				fn(w, r)
+				return
+			}
+			writeOpenAIChatOK(w, replyText)
+		}))
+		t.Cleanup(srv.Close)
+		channels[idx].BaseURL = &srv.URL
+		require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", channels[idx].Id).Update("base_url", srv.URL).Error)
+	}
 	model.InitChannelCache()
 
 	if service.GetHttpClient() == nil {
@@ -196,9 +212,27 @@ func newCooldownPolicyEnv(t *testing.T, modelPrefix string, retryTimes int, maxA
 		common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{AcceptUnsetRatioModel: true})
 	})
 	router.Use(middleware.Distribute())
-	router.POST("/v1/chat/completions", func(c *gin.Context) { Relay(c, types.RelayFormatOpenAI) })
-	router.POST("/v1/responses", func(c *gin.Context) { Relay(c, types.RelayFormatOpenAIResponses) })
-	router.POST("/v1/messages", func(c *gin.Context) { Relay(c, types.RelayFormatClaude) })
+	recordObservability := func(c *gin.Context) {
+		adminInfo := map[string]interface{}{}
+		service.AppendChannelSoftCooldownAdminInfo(c, adminInfo)
+		useCh := append([]string(nil), c.GetStringSlice("use_channel")...)
+		env.mu.Lock()
+		env.lastAdminInfo = adminInfo
+		env.lastUseChannel = useCh
+		env.mu.Unlock()
+	}
+	router.POST("/v1/chat/completions", func(c *gin.Context) {
+		Relay(c, types.RelayFormatOpenAI)
+		recordObservability(c)
+	})
+	router.POST("/v1/responses", func(c *gin.Context) {
+		Relay(c, types.RelayFormatOpenAIResponses)
+		recordObservability(c)
+	})
+	router.POST("/v1/messages", func(c *gin.Context) {
+		Relay(c, types.RelayFormatClaude)
+		recordObservability(c)
+	})
 	env.router = router
 	return env
 }
@@ -229,16 +263,24 @@ func (e *cooldownPolicyEnv) enableAnthropicChannels() {
 	model.InitChannelCache()
 }
 
-func (e *cooldownPolicyEnv) setPrimary(fn func(w http.ResponseWriter, r *http.Request)) {
+func (e *cooldownPolicyEnv) setChannel(idx int, fn func(w http.ResponseWriter, r *http.Request)) {
 	e.mu.Lock()
-	e.primaryFn = fn
+	e.channelFns[idx] = fn
 	e.mu.Unlock()
 }
 
+func (e *cooldownPolicyEnv) setPrimary(fn func(w http.ResponseWriter, r *http.Request)) {
+	e.setChannel(0, fn)
+}
+
 func (e *cooldownPolicyEnv) setBackup(fn func(w http.ResponseWriter, r *http.Request)) {
+	e.setChannel(1, fn)
+}
+
+func (e *cooldownPolicyEnv) lastLogSnapshot() (map[string]interface{}, []string) {
 	e.mu.Lock()
-	e.backupFn = fn
-	e.mu.Unlock()
+	defer e.mu.Unlock()
+	return e.lastAdminInfo, append([]string(nil), e.lastUseChannel...)
 }
 
 func (e *cooldownPolicyEnv) recordHit(name string) {
@@ -385,13 +427,19 @@ func TestCooldownPolicySingleTransientFailureKeepsPrimaryForOtherStickySessions(
 			assert.Contains(t, w.Body.String(), "备用渠道成功")
 			assert.Equal(t, []string{"primary", "backup"}, env.takeHits())
 
-			// 主渠道恢复后：别的粘性对话 conv-b 与 conv-a 自己下一次都仍走主渠道
+			// 主渠道恢复后：别的粘性对话 conv-b 立即走主渠道；conv-a 因慢失败 (>=5s) 60s 内降级走备用，60s 后回主渠道
 			env.setPrimary(nil)
 			wB := env.sendChat("conv-b", false)
 			require.Equal(t, http.StatusOK, wB.Code)
 			assert.Contains(t, wB.Body.String(), "主渠道成功")
 			assert.Equal(t, []string{"primary"}, env.takeHits())
 
+			wAFallback := env.sendChat("conv-a", false)
+			require.Equal(t, http.StatusOK, wAFallback.Code)
+			assert.Contains(t, wAFallback.Body.String(), "备用渠道成功")
+			assert.Equal(t, []string{"backup"}, env.takeHits())
+
+			env.clock.Advance(61 * time.Second)
 			wA2 := env.sendChat("conv-a", false)
 			require.Equal(t, http.StatusOK, wA2.Code)
 			assert.Contains(t, wA2.Body.String(), "主渠道成功")
@@ -455,25 +503,60 @@ func TestCooldownPolicyStreamConcurrencyLimitWithHeartbeatKeepsPrimaryAndNoStrik
 	require.NoError(t, err)
 	assert.False(t, disabled, "拥挤错误不能累计连续次数升级禁用")
 
-	// 主渠道不拥挤后：别的对话和它自己的下一次请求都仍回主渠道
+	// 主渠道不拥挤后：别的对话始终走主渠道；sess-self 在 60s 降级期内先走备用、不撞主渠道，60s 到期后回主渠道
 	env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { writeResponsesOK(w, "主渠道回复") })
 	wOther := env.sendResponses("sess-other", true)
 	require.Equal(t, http.StatusOK, wOther.Code)
 	assert.Contains(t, wOther.Body.String(), "主渠道回复")
 	assert.Equal(t, []string{"primary"}, env.takeHits())
 
+	wSelfFallback := env.sendResponses("sess-self", true)
+	require.Equal(t, http.StatusOK, wSelfFallback.Code)
+	assert.Contains(t, wSelfFallback.Body.String(), "备用渠道回复")
+	assert.Equal(t, []string{"backup"}, env.takeHits())
+
+	env.clock.Advance(61 * time.Second)
 	wSelfNext := env.sendResponses("sess-self", true)
 	require.Equal(t, http.StatusOK, wSelfNext.Code)
 	assert.Contains(t, wSelfNext.Body.String(), "主渠道回复")
 	assert.Equal(t, []string{"primary"}, env.takeHits())
 }
 
-// c. 429 gateway_queue_full 在原渠道短暂等待后重试成功，不换渠道（含等待期客户端断开立即停）
-func TestCooldownPolicyQueueFull429RetriesOnSameChannelWithoutFailover(t *testing.T) {
-	t.Run("retry_succeeds_on_primary", func(t *testing.T) {
+// c. 429 gateway_queue_full 属于第 1 类排队超限，不再原渠道重试，直接走备用；主渠道只请求一次、快速失败保留原粘性下一次回主渠道；
+// 第 2 类快速失败仍保留原渠道等 1 秒重试，等待期客户端断开立即停。
+func TestCooldownPolicyQueueFull429FailsOverImmediatelyAndTransientFastFailureRetries(t *testing.T) {
+	t.Run("queue_full_429_fails_over_immediately_and_keeps_sticky_primary", func(t *testing.T) {
 		env := newCooldownPolicyEnv(t, "policy-queue-full", 2, 5, false)
 
 		require.Equal(t, http.StatusOK, env.sendChat("conv-q", false).Code)
+		require.Equal(t, []string{"primary"}, env.takeHits())
+		env.takeWaits()
+
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+			env.clock.Advance(100 * time.Millisecond)
+			writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "gateway_queue_full", "Too many pending requests, please retry later")
+		})
+
+		w := env.sendChat("conv-q", false)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Contains(t, w.Body.String(), "备用渠道成功")
+		assert.Equal(t, []string{"primary", "backup"}, env.takeHits(), "gateway_queue_full 不在原渠道重试，主渠道只请求一次并直接换备用")
+		assert.Empty(t, env.takeWaits())
+		_, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
+		assert.False(t, cooling)
+
+		// 命中主渠道粘性且快速失败 (<5s)：保留原粘性，下一次仍回主渠道
+		env.setPrimary(nil)
+		wNext := env.sendChat("conv-q", false)
+		require.Equal(t, http.StatusOK, wNext.Code)
+		assert.Contains(t, wNext.Body.String(), "主渠道成功")
+		assert.Equal(t, []string{"primary"}, env.takeHits())
+	})
+
+	t.Run("transient_500_fast_failure_retries_on_primary", func(t *testing.T) {
+		env := newCooldownPolicyEnv(t, "policy-transient-fast-retry", 2, 5, false)
+
+		require.Equal(t, http.StatusOK, env.sendChat("conv-500", false).Code)
 		require.Equal(t, []string{"primary"}, env.takeHits())
 		env.takeWaits()
 
@@ -482,13 +565,13 @@ func TestCooldownPolicyQueueFull429RetriesOnSameChannelWithoutFailover(t *testin
 			attempt++
 			if attempt == 1 {
 				env.clock.Advance(100 * time.Millisecond)
-				writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "gateway_queue_full", "Too many pending requests, please retry later")
+				writeOpenAIError(w, http.StatusInternalServerError, "server_error", "internal_error", "transient 500")
 				return
 			}
 			writeOpenAIChatOK(w, "主渠道重试成功")
 		})
 
-		w := env.sendChat("conv-q", false)
+		w := env.sendChat("conv-500", false)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		assert.Contains(t, w.Body.String(), "主渠道重试成功")
 		assert.Equal(t, []string{"primary", "primary"}, env.takeHits())
@@ -498,7 +581,7 @@ func TestCooldownPolicyQueueFull429RetriesOnSameChannelWithoutFailover(t *testin
 	})
 
 	t.Run("client_disconnect_during_wait_stops_immediately", func(t *testing.T) {
-		env := newCooldownPolicyEnv(t, "policy-queue-full-cancel", 2, 5, false)
+		env := newCooldownPolicyEnv(t, "policy-transient-cancel", 2, 5, false)
 
 		require.Equal(t, http.StatusOK, env.sendChat("conv-cancel", false).Code)
 		require.Equal(t, []string{"primary"}, env.takeHits())
@@ -513,7 +596,7 @@ func TestCooldownPolicyQueueFull429RetriesOnSameChannelWithoutFailover(t *testin
 
 		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
 			env.clock.Advance(100 * time.Millisecond)
-			writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "gateway_queue_full", "Too many pending requests, please retry later")
+			writeOpenAIError(w, http.StatusInternalServerError, "server_error", "internal_error", "transient 500")
 		})
 
 		_ = env.sendChatWithContext(ctx, "conv-cancel", false)
@@ -730,11 +813,11 @@ func TestCooldownPolicyRepeatedFailuresForSameConversationRebindAffinity(t *test
 	require.Equal(t, http.StatusOK, env.sendChat("conv-b", false).Code)
 	require.Equal(t, []string{"primary"}, env.takeHits())
 
-	// t=0s：conv-a 在主渠道失败（慢故障，直接换备用），主渠道不冷却、conv-a 暂保留原粘性
+	// t=0s：conv-a 在主渠道遇到快速失败 (<5s)，原渠道重试后换备用成功，主渠道不冷却、conv-a 保留原粘性
 	env.setPrimary(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		if strings.Contains(string(body), `"conv-a"`) {
-			env.clock.Advance(6 * time.Second)
+			env.clock.Advance(100 * time.Millisecond)
 			writeOpenAIError(w, http.StatusInternalServerError, "server_error", "internal_error", "conv-a failed")
 			return
 		}
@@ -743,7 +826,7 @@ func TestCooldownPolicyRepeatedFailuresForSameConversationRebindAffinity(t *test
 	w1 := env.sendChat("conv-a", false)
 	require.Equal(t, http.StatusOK, w1.Code)
 	assert.Contains(t, w1.Body.String(), "备用渠道成功")
-	assert.Equal(t, []string{"primary", "backup"}, env.takeHits())
+	assert.Equal(t, []string{"primary", "primary", "backup"}, env.takeHits())
 
 	// t+1s：conv-b 在主渠道成功，清掉渠道×模型失败记录（证明渠道本身是好的）
 	env.clock.Advance(1 * time.Second)
@@ -751,7 +834,7 @@ func TestCooldownPolicyRepeatedFailuresForSameConversationRebindAffinity(t *test
 	require.Equal(t, http.StatusOK, wB.Code)
 	assert.Equal(t, []string{"primary"}, env.takeHits())
 
-	// 距 conv-a 首次失败 >=3s 后，conv-a 再次回主渠道又失败 -> 改粘备用渠道，但主渠道仍不冷却
+	// 距 conv-a 首次失败 >=3s 后，conv-a 再次回主渠道又失败 -> 确认该会话持续失败，立即改粘备用渠道（不原渠道重试），但主渠道仍不冷却
 	env.clock.Advance(3 * time.Second)
 	w2 := env.sendChat("conv-a", false)
 	require.Equal(t, http.StatusOK, w2.Code)
@@ -907,8 +990,14 @@ func TestCooldownPolicyHeartbeat30sConcurrencyLimitFailsOverCleanly(t *testing.T
 		assert.Equal(t, 1, strings.Count(raw, "备用渠道完整回复"), "客户端正文不能重复")
 		assert.Equal(t, 1, strings.Count(raw, `"response.completed"`), "客户端只能收到一次完整结束事件")
 
-		// 粘性仍是主渠道
+		// 30s 慢失败后 60s 内本对话降级粘在备用、不再撞主渠道，60s 到期后回主渠道
 		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { writeResponsesStreamOK(w, "主渠道回复") })
+		wInWindow := env.sendResponses("sess-hb30-resp", true)
+		require.Equal(t, http.StatusOK, wInWindow.Code)
+		assert.Equal(t, []string{"backup"}, env.takeHits())
+		assert.Contains(t, wInWindow.Body.String(), "备用渠道完整回复")
+
+		env.clock.Advance(61 * time.Second)
 		wNext := env.sendResponses("sess-hb30-resp", true)
 		require.Equal(t, http.StatusOK, wNext.Code)
 		assert.Equal(t, []string{"primary"}, env.takeHits())
@@ -958,8 +1047,14 @@ func TestCooldownPolicyHeartbeat30sConcurrencyLimitFailsOverCleanly(t *testing.T
 		assert.Equal(t, 1, strings.Count(raw, "备用渠道完整回复"), "客户端正文不能重复")
 		assert.Equal(t, 1, strings.Count(raw, "event: message_stop"), "只能有一次 message_stop")
 
-		// 粘性仍是主渠道
+		// 30s 慢失败后 60s 内本对话降级粘在备用、不再撞主渠道，60s 到期后回主渠道
 		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { writeClaudeStreamOK(w, "主渠道回复") })
+		wInWindow := env.sendClaude("sess-hb30-claude", true)
+		require.Equal(t, http.StatusOK, wInWindow.Code)
+		assert.Equal(t, []string{"backup"}, env.takeHits())
+		assert.Contains(t, wInWindow.Body.String(), "备用渠道完整回复")
+
+		env.clock.Advance(61 * time.Second)
 		wNext := env.sendClaude("sess-hb30-claude", true)
 		require.Equal(t, http.StatusOK, wNext.Code)
 		assert.Equal(t, []string{"primary"}, env.takeHits())
@@ -967,7 +1062,7 @@ func TestCooldownPolicyHeartbeat30sConcurrencyLimitFailsOverCleanly(t *testing.T
 	})
 }
 
-// 主渠道心跳后很快失败（<5 秒、只写过心跳）：在原渠道重试一次成功，客户端内容不重复。
+// 主渠道心跳后很快遇到第 2 类偶发失败（<5 秒、只写过心跳）：在原渠道重试一次成功，客户端内容不重复。
 func TestCooldownPolicyHeartbeatFastFailureRetriesSameChannelWithoutDuplication(t *testing.T) {
 	t.Run("responses", func(t *testing.T) {
 		env := newCooldownPolicyEnv(t, "policy-hbfast-responses", 2, 5, false)
@@ -990,7 +1085,7 @@ func TestCooldownPolicyHeartbeatFastFailureRetriesSameChannelWithoutDuplication(
 				env.clock.Advance(500 * time.Millisecond)
 				w.Header().Set("Content-Type", "text/event-stream")
 				w.WriteHeader(http.StatusOK)
-				_, _ = io.WriteString(w, `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"gateway_concurrency_limit","message":"Concurrency limit exceeded for user, please retry later"}}}`+"\n\n")
+				_, _ = io.WriteString(w, `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"transient upstream stream error"}}}`+"\n\n")
 				return
 			}
 			writeResponsesStreamOK(w, "主渠道原渠道重试成功")
@@ -998,12 +1093,12 @@ func TestCooldownPolicyHeartbeatFastFailureRetriesSameChannelWithoutDuplication(
 
 		w := env.sendResponses("sess-hbfast-resp", true)
 		require.Equal(t, http.StatusOK, w.Code)
-		assert.Equal(t, []string{"primary", "primary"}, env.takeHits(), "只写过心跳且 <5s 快速失败应在原渠道重试一次成功")
+		assert.Equal(t, []string{"primary", "primary"}, env.takeHits(), "只写过心跳且 <5s 第 2 类快速失败应在原渠道重试一次成功")
 		assert.Equal(t, []time.Duration{time.Second}, env.takeWaits())
 
 		raw := w.Body.String()
 		assert.Contains(t, raw, ": PING\n\n")
-		assert.NotContains(t, raw, "gateway_concurrency_limit")
+		assert.NotContains(t, raw, "transient upstream stream error")
 		frames := assertValidSSEFrames(t, raw)
 		require.NotEmpty(t, frames)
 		for _, f := range frames {
@@ -1034,7 +1129,7 @@ func TestCooldownPolicyHeartbeatFastFailureRetriesSameChannelWithoutDuplication(
 				env.clock.Advance(500 * time.Millisecond)
 				w.Header().Set("Content-Type", "text/event-stream")
 				w.WriteHeader(http.StatusOK)
-				_, _ = io.WriteString(w, "event: error\n"+`data: {"type":"error","error":{"type":"gateway_concurrency_limit","message":"Concurrency limit exceeded for user, please retry later"}}`+"\n\n")
+				_, _ = io.WriteString(w, "event: error\n"+`data: {"type":"error","error":{"type":"api_error","message":"transient claude stream error"}}`+"\n\n")
 				return
 			}
 			writeClaudeStreamOK(w, "主渠道原渠道重试成功")
@@ -1042,12 +1137,12 @@ func TestCooldownPolicyHeartbeatFastFailureRetriesSameChannelWithoutDuplication(
 
 		w := env.sendClaude("sess-hbfast-claude", true)
 		require.Equal(t, http.StatusOK, w.Code)
-		assert.Equal(t, []string{"primary", "primary"}, env.takeHits(), "只写过心跳且 <5s 快速失败应在原渠道重试一次成功")
+		assert.Equal(t, []string{"primary", "primary"}, env.takeHits(), "只写过心跳且 <5s 第 2 类快速失败应在原渠道重试一次成功")
 		assert.Equal(t, []time.Duration{time.Second}, env.takeWaits())
 
 		raw := w.Body.String()
 		assert.Contains(t, raw, ": PING\n\n")
-		assert.NotContains(t, raw, "gateway_concurrency_limit")
+		assert.NotContains(t, raw, "transient claude stream error")
 		frames := assertValidSSEFrames(t, raw)
 		require.NotEmpty(t, frames)
 		for _, f := range frames {
@@ -1137,4 +1232,352 @@ func TestCooldownPolicyAllChannelsCongestedReturnsUpstreamUnavailableWithoutCool
 			assert.False(t, disabled, "全渠道拥挤不得禁用渠道 #%d", ch.Id)
 		}
 	})
+}
+
+// 粘性对话遇 30 秒/120 秒排队超限后去备用，60 秒内下一次请求仍走备用、不再撞主渠道，60 秒后回主渠道；同时另一条粘性对话始终走主渠道。
+func TestCooldownPolicySlowCongestion30sAnd120sUsesFallbackBindingAndReturnsAfter60s(t *testing.T) {
+	for _, waitDur := range []time.Duration{30 * time.Second, 120 * time.Second} {
+		t.Run(waitDur.String(), func(t *testing.T) {
+			env := newCooldownPolicyEnv(t, "policy-slow-congestion-"+waitDur.String(), 2, 5, false)
+			env.enableTworkResponses()
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { writeResponsesStreamOK(w, "主渠道回复") })
+			env.setBackup(func(w http.ResponseWriter, _ *http.Request) { writeResponsesStreamOK(w, "备用渠道回复") })
+
+			require.Equal(t, http.StatusOK, env.sendResponses("sess-a", true).Code)
+			require.Equal(t, []string{"primary"}, env.takeHits())
+			require.Equal(t, http.StatusOK, env.sendResponses("sess-b", true).Code)
+			require.Equal(t, []string{"primary"}, env.takeHits())
+
+			// sess-a 在主渠道排队 30s / 120s 后报排队超限
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+				env.mu.Lock()
+				reqCtx := env.lastGinCtx
+				env.mu.Unlock()
+				helper.SetEventStreamHeaders(reqCtx)
+				require.NoError(t, helper.PingData(reqCtx))
+				env.clock.Advance(waitDur)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"gateway_concurrency_limit","message":"Concurrency limit exceeded for account, please retry later"}}}`+"\n\n")
+			})
+
+			w := env.sendResponses("sess-a", true)
+			require.Equal(t, http.StatusOK, w.Code)
+			assert.Contains(t, w.Body.String(), "备用渠道回复")
+			assert.Equal(t, []string{"primary", "backup"}, env.takeHits())
+			assert.Empty(t, env.takeWaits())
+			_, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
+			assert.False(t, cooling, "排队超限不得冷却主渠道")
+
+			// 主渠道恢复后：60 秒内 sess-a 继续走备用、不再撞主渠道，sess-b 始终走主渠道
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { writeResponsesStreamOK(w, "主渠道回复") })
+			env.clock.Advance(10 * time.Second)
+
+			wAIn := env.sendResponses("sess-a", true)
+			require.Equal(t, http.StatusOK, wAIn.Code)
+			assert.Contains(t, wAIn.Body.String(), "备用渠道回复")
+			assert.Equal(t, []string{"backup"}, env.takeHits(), "60 秒降级期内 sess-a 应直接走备用")
+
+			wB := env.sendResponses("sess-b", true)
+			require.Equal(t, http.StatusOK, wB.Code)
+			assert.Contains(t, wB.Body.String(), "主渠道回复")
+			assert.Equal(t, []string{"primary"}, env.takeHits(), "另一条粘性对话应始终走主渠道")
+
+			// 满 60 秒后降级绑定到期，sess-a 回到主渠道
+			env.clock.Advance(51 * time.Second)
+			wAAfter := env.sendResponses("sess-a", true)
+			require.Equal(t, http.StatusOK, wAAfter.Code)
+			assert.Contains(t, wAAfter.Body.String(), "主渠道回复")
+			assert.Equal(t, []string{"primary"}, env.takeHits(), "60 秒降级期到期后应回到主渠道")
+		})
+	}
+}
+
+// 等待 1 秒期间主渠道被禁用或进入冷却，不再请求主渠道，直接换备用。
+func TestCooldownPolicySameChannelRetryRechecksChannelAvailabilityAfterWait(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		duringWait func(env *cooldownPolicyEnv)
+	}{
+		{
+			name: "model_disabled_during_wait",
+			duringWait: func(env *cooldownPolicyEnv) {
+				require.NoError(t, model.DB.Create(&model.ChannelModelDisabled{
+					ChannelId: env.channels[0].Id,
+					Model:     env.modelName,
+					Source:    model.DisabledSourceRelay,
+					Reason:    "disabled during wait",
+				}).Error)
+			},
+		},
+		{
+			name: "channel_disabled_during_wait",
+			duringWait: func(env *cooldownPolicyEnv) {
+				require.NoError(t, model.DB.Model(&model.Channel{}).
+					Where("id = ?", env.channels[0].Id).
+					Update("status", common.ChannelStatusManuallyDisabled).Error)
+				model.InitChannelCache()
+			},
+		},
+		{
+			name: "channel_cooled_during_wait",
+			duringWait: func(env *cooldownPolicyEnv) {
+				service.RecordChannelSoftCooldown(nil, env.channels[0].Id, env.modelName, http.StatusTooManyRequests, "rate_limit_error")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newCooldownPolicyEnv(t, "policy-recheck-"+tc.name, 2, 5, false)
+			require.Equal(t, http.StatusOK, env.sendChat("conv-recheck", false).Code)
+			require.Equal(t, []string{"primary"}, env.takeHits())
+			env.takeWaits()
+
+			origWait := sameChannelRetryWait
+			sameChannelRetryWait = func(ctx context.Context, d time.Duration) bool {
+				env.clock.Advance(d)
+				tc.duringWait(env)
+				return ctx.Err() == nil
+			}
+			t.Cleanup(func() { sameChannelRetryWait = origWait })
+
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+				env.clock.Advance(100 * time.Millisecond)
+				writeOpenAIError(w, http.StatusInternalServerError, "server_error", "internal_error", "transient 500")
+			})
+
+			w := env.sendChat("conv-recheck", false)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Contains(t, w.Body.String(), "备用渠道成功")
+			assert.Equal(t, []string{"primary", "backup"}, env.takeHits(), "等待期间主渠道不可用后不得再次请求主渠道，应直接换备用")
+			adminInfo, useChannel := env.lastLogSnapshot()
+			assert.Equal(t, []string{fmt.Sprint(env.channels[0].Id), fmt.Sprint(env.channels[1].Id)}, useChannel)
+			if sc, ok := adminInfo["soft_cooldown"].(map[string]interface{}); ok {
+				assert.Equal(t, false, sc["same_channel_retried"])
+			}
+		})
+	}
+}
+
+// 主渠道真 429、备一 503、备三成功，下一次请求不去备一。
+func TestCooldownPolicyThreeChannelsPrimary429Backup1_503Backup2SuccessSkipsBackup1NextTime(t *testing.T) {
+	env := newCooldownPolicyEnvWithCount(t, "policy-three-ch", 3, 3, 5, false)
+
+	// 先建立在主渠道的粘性
+	require.Equal(t, http.StatusOK, env.sendChat("conv-3ch", false).Code)
+	require.Equal(t, []string{"primary"}, env.takeHits())
+
+	env.setChannel(0, func(w http.ResponseWriter, _ *http.Request) {
+		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "real 429")
+	})
+	env.setChannel(1, func(w http.ResponseWriter, _ *http.Request) {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "internal_error", "backup1 503")
+	})
+
+	w1 := env.sendChat("conv-3ch", false)
+	require.Equal(t, http.StatusOK, w1.Code, w1.Body.String())
+	assert.Contains(t, w1.Body.String(), "备用渠道2成功")
+	assert.Equal(t, []string{"primary", "backup", "backup2"}, env.takeHits())
+
+	// 下一次请求在降级期内应直接走备三（backup2），不去备一（backup）
+	env.clock.Advance(10 * time.Second)
+	w2 := env.sendChat("conv-3ch", false)
+	require.Equal(t, http.StatusOK, w2.Code)
+	assert.Contains(t, w2.Body.String(), "备用渠道2成功")
+	assert.Equal(t, []string{"backup2"}, env.takeHits(), "下一次请求应直接走成功的备三，不能再打备一")
+}
+
+// 没有粘性的新对话主渠道失败后绑到备用，但降级到期后回到主渠道。
+func TestCooldownPolicyNewConversationWithoutAffinityUsesFallbackBindingThenReturnsToPrimary(t *testing.T) {
+	env := newCooldownPolicyEnv(t, "policy-new-conv-fallback", 2, 5, false)
+
+	env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+		env.clock.Advance(100 * time.Millisecond)
+		writeOpenAIError(w, http.StatusInternalServerError, "server_error", "internal_error", "first turn 500")
+	})
+
+	// 首轮无粘性：主渠道失败 -> 换备用成功，写入 60s 降级绑定
+	w1 := env.sendChat("conv-brand-new", false)
+	require.Equal(t, http.StatusOK, w1.Code)
+	assert.Contains(t, w1.Body.String(), "备用渠道成功")
+	assert.Equal(t, []string{"primary", "backup"}, env.takeHits())
+	assert.Empty(t, env.takeWaits(), "未命中粘性的新对话不做原渠道重试")
+	_, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
+	assert.False(t, cooling)
+
+	// 主渠道恢复后：60s 内本对话仍走备用，60s 后回到主渠道
+	env.setPrimary(nil)
+	env.clock.Advance(10 * time.Second)
+	w2 := env.sendChat("conv-brand-new", false)
+	require.Equal(t, http.StatusOK, w2.Code)
+	assert.Contains(t, w2.Body.String(), "备用渠道成功")
+	assert.Equal(t, []string{"backup"}, env.takeHits())
+
+	env.clock.Advance(51 * time.Second)
+	w3 := env.sendChat("conv-brand-new", false)
+	require.Equal(t, http.StatusOK, w3.Code)
+	assert.Contains(t, w3.Body.String(), "主渠道成功")
+	assert.Equal(t, []string{"primary"}, env.takeHits())
+}
+
+// 429 rate_limit_exceeded 带 "Concurrency limit exceeded for organization"、402 billing_error 带 "Too many pending requests" 走旧规则。
+func TestCooldownPolicyFalsePositiveCongestionTextsFollowLegacyRules(t *testing.T) {
+	t.Run("429_rate_limit_exceeded_org_concurrency", func(t *testing.T) {
+		env := newCooldownPolicyEnv(t, "policy-fp-429-org", 2, 5, false)
+		require.Equal(t, http.StatusOK, env.sendChat("conv-org", false).Code)
+		require.Equal(t, []string{"primary"}, env.takeHits())
+
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+			writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Concurrency limit exceeded for organization")
+		})
+		w := env.sendChat("conv-org", false)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, []string{"primary", "backup"}, env.takeHits())
+		_, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
+		assert.True(t, cooling, "明确真限流码 rate_limit_exceeded 必须走旧规则立即冷却")
+	})
+
+	t.Run("402_billing_error_too_many_pending", func(t *testing.T) {
+		env := newCooldownPolicyEnv(t, "policy-fp-402-pending", 2, 5, true)
+		withAutoDisable(t)
+		require.Equal(t, http.StatusOK, env.sendChat("conv-402", false).Code)
+		require.Equal(t, []string{"primary"}, env.takeHits())
+
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+			writeOpenAIError(w, http.StatusPaymentRequired, "billing_error", "", "Too many pending requests")
+		})
+		w := env.sendChat("conv-402", false)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, []string{"primary", "backup"}, env.takeHits())
+		_, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
+		assert.True(t, cooling, "402 billing_error 属于硬故障，不能误判成排队，必须立即冷却")
+		require.Eventually(t, func() bool {
+			disabled, err := model.IsChannelModelDisabled(env.channels[0].Id, env.modelName)
+			return err == nil && disabled
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+}
+
+// 两次失败相隔 1 小时且中间无成功会冷却（24 小时保留期）。
+func TestCooldownPolicyTwoFailuresOneHourApartCoolChannel(t *testing.T) {
+	env := newCooldownPolicyEnv(t, "policy-1h-apart", 2, 5, false)
+
+	env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+		writeOpenAIError(w, http.StatusInternalServerError, "server_error", "internal_error", "low traffic 500")
+	})
+	require.Equal(t, http.StatusOK, env.sendChat("conv-low-1", false).Code)
+	_, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
+	assert.False(t, cooling)
+
+	env.clock.Advance(1 * time.Hour)
+	require.Equal(t, http.StatusOK, env.sendChat("conv-low-2", false).Code)
+	_, cooling = service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
+	assert.True(t, cooling, "相隔 1 小时无成功再次失败应触发冷却")
+
+	env.takeHits()
+	require.Equal(t, http.StatusOK, env.sendChat("conv-low-3", false).Code)
+	assert.Equal(t, []string{"backup"}, env.takeHits())
+}
+
+// 日志字段：原渠道重试追加进 use_channel（形如 9700,9700,9701）；未冷却的第 1/2 类也输出 admin_info.soft_cooldown。
+func TestCooldownPolicyLogsUseChannelAndSoftCooldownAdminInfo(t *testing.T) {
+	t.Run("transient_same_channel_retry_then_backup", func(t *testing.T) {
+		env := newCooldownPolicyEnv(t, "policy-log-transient", 2, 5, false)
+		require.Equal(t, http.StatusOK, env.sendChat("conv-log-t", false).Code)
+		env.takeHits()
+
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+			env.clock.Advance(100 * time.Millisecond)
+			writeOpenAIError(w, http.StatusInternalServerError, "server_error", "internal_error", "transient 500")
+		})
+		w := env.sendChat("conv-log-t", false)
+		require.Equal(t, http.StatusOK, w.Code)
+
+		adminInfo, useChannel := env.lastLogSnapshot()
+		assert.Equal(t, []string{
+			fmt.Sprint(env.channels[0].Id),
+			fmt.Sprint(env.channels[0].Id),
+			fmt.Sprint(env.channels[1].Id),
+		}, useChannel, "原渠道重试必须追加进 use_channel")
+		sc, ok := adminInfo["soft_cooldown"].(map[string]interface{})
+		require.True(t, ok, "未冷却的第 2 类故障也应输出 admin_info.soft_cooldown")
+		assert.Equal(t, false, sc["applied"])
+		assert.Equal(t, "transient", sc["reason_class"])
+		assert.Equal(t, true, sc["same_channel_retried"])
+	})
+
+	t.Run("congestion_direct_failover", func(t *testing.T) {
+		env := newCooldownPolicyEnv(t, "policy-log-congestion", 2, 5, false)
+		require.Equal(t, http.StatusOK, env.sendChat("conv-log-c", false).Code)
+		env.takeHits()
+
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+			env.clock.Advance(100 * time.Millisecond)
+			writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "gateway_queue_full", "Too many pending requests")
+		})
+		w := env.sendChat("conv-log-c", false)
+		require.Equal(t, http.StatusOK, w.Code)
+
+		adminInfo, useChannel := env.lastLogSnapshot()
+		assert.Equal(t, []string{
+			fmt.Sprint(env.channels[0].Id),
+			fmt.Sprint(env.channels[1].Id),
+		}, useChannel)
+		sc, ok := adminInfo["soft_cooldown"].(map[string]interface{})
+		require.True(t, ok, "未冷却的第 1 类排队超限也应输出 admin_info.soft_cooldown")
+		assert.Equal(t, false, sc["applied"])
+		assert.Equal(t, "congestion", sc["reason_class"])
+		assert.Equal(t, false, sc["same_channel_retried"])
+	})
+}
+
+// 恢复试探时遇到排队超限：不续冷却、不计次、不禁用，其他请求继续绕开，每 30 秒放一个试探。
+func TestCooldownPolicyRecoveryProbeCongestionKeepsCooldownWithoutEscalation(t *testing.T) {
+	env := newCooldownPolicyEnv(t, "policy-probe-congestion", 2, 5, true)
+	withAutoDisable(t)
+
+	// 先用真 429 让主渠道进入冷却（strikes=1，ProbeAfterExpiry=true）
+	env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "real 429")
+	})
+	require.Equal(t, http.StatusOK, env.sendChat("conv-cool", false).Code)
+	entryBefore, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
+	require.True(t, cooling)
+	require.Equal(t, 1, entryBefore.Strikes)
+	env.takeHits()
+
+	// 推进 61 秒冷却到期；主渠道试探时返回排队超限
+	env.clock.Advance(61 * time.Second)
+	env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "gateway_queue_full", "Too many pending requests")
+	})
+	wProbe := env.sendChat("conv-probe-1", false)
+	require.Equal(t, http.StatusOK, wProbe.Code)
+	assert.Contains(t, wProbe.Body.String(), "备用渠道成功")
+	assert.Equal(t, []string{"primary", "backup"}, env.takeHits(), "冷却到期放行一次试探，遇拥挤后换备用成功")
+
+	// 30 秒内其他请求继续绕开主渠道；主渠道未续冷却、未增次数、未禁用
+	env.clock.Advance(5 * time.Second)
+	wOther := env.sendChat("conv-other-during-lease", false)
+	require.Equal(t, http.StatusOK, wOther.Code)
+	assert.Equal(t, []string{"backup"}, env.takeHits(), "30 秒试探间隔内其他请求应继续绕开主渠道")
+	entryAfter, coolingAfter := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
+	assert.True(t, coolingAfter)
+	assert.Equal(t, entryBefore.ExpiresAt, entryAfter.ExpiresAt, "排队超限不得续冷却")
+	assert.Equal(t, 1, entryAfter.Strikes, "排队超限不得增加连续次数")
+	require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 2*time.Second, 10*time.Millisecond)
+	disabled, err := model.IsChannelModelDisabled(env.channels[0].Id, env.modelName)
+	require.NoError(t, err)
+	assert.False(t, disabled, "排队超限不得触发禁用")
+
+	// 再过 26 秒（满 30 秒试探间隔）放行下一次试探；主渠道恢复后成功清掉冷却
+	env.clock.Advance(26 * time.Second)
+	env.setPrimary(nil)
+	wRecover := env.sendChat("conv-probe-2", false)
+	require.Equal(t, http.StatusOK, wRecover.Code)
+	assert.Contains(t, wRecover.Body.String(), "主渠道成功")
+	assert.Equal(t, []string{"primary"}, env.takeHits(), "每 30 秒应放行一次新试探")
+
+	wFinal := env.sendChat("conv-after-recover", false)
+	require.Equal(t, http.StatusOK, wFinal.Code)
+	assert.Equal(t, []string{"primary"}, env.takeHits(), "试探成功后主渠道恢复正常")
 }
