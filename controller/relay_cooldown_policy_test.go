@@ -1077,40 +1077,101 @@ func TestCooldownPolicyTrue429AuthBillingAndConfigErrorsKeepLegacyBehavior(t *te
 	})
 }
 
-// 已写出正文后断流不重发（且同样按第 2 类判断冷却）。
+// 已写出正文后断流不重发，覆盖 Chat、Responses、Claude 三种协议：
+// 断流一次即立即冷却渠道、下一轮走备用、61 秒后试探成功回主渠道。
 func TestCooldownPolicyStreamFailureAfterOutputNeverResends(t *testing.T) {
-	env := newCooldownPolicyEnv(t, "policy-after-output", 2, 5, false)
+	protocols := []struct {
+		name        string
+		setup       func(env *cooldownPolicyEnv)
+		writeOK     func(w http.ResponseWriter, text string)
+		writeBroken func(w http.ResponseWriter)
+		send        func(env *cooldownPolicyEnv, session string, stream bool) *httptest.ResponseRecorder
+		wantErrText string
+	}{
+		{
+			name:    "chat",
+			writeOK: writeOpenAIChatOK,
+			writeBroken: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n"+
+					"data: {\"error\":{\"message\":\"upstream dropped\",\"type\":\"server_error\"}}\n\n")
+			},
+			send:        func(env *cooldownPolicyEnv, session string, stream bool) *httptest.ResponseRecorder { return env.sendChat(session, stream) },
+			wantErrText: "upstream dropped",
+		},
+		{
+			name:    "responses",
+			setup:   func(env *cooldownPolicyEnv) { env.enableTworkResponses() },
+			writeOK: writeResponsesStreamOK,
+			writeBroken: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"写了一半\"}\n\n"+
+					`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"upstream dropped"}}}`+"\n\n")
+			},
+			send:        func(env *cooldownPolicyEnv, session string, stream bool) *httptest.ResponseRecorder { return env.sendResponses(session, true) },
+			wantErrText: `"type":"error"`,
+		},
+		{
+			name:    "claude",
+			setup:   func(env *cooldownPolicyEnv) { env.enableAnthropicChannels() },
+			writeOK: writeClaudeStreamOK,
+			writeBroken: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "event: message_start\n"+
+					`data: {"type":"message_start","message":{"id":"msg_half","type":"message","role":"assistant","model":"claude-test","content":[],"stop_reason":null,"usage":{"input_tokens":5,"output_tokens":1}}}`+"\n\n"+
+					"event: content_block_start\n"+
+					`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`+"\n\n"+
+					"event: content_block_delta\n"+
+					`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"写了一半"}}`+"\n\n"+
+					"event: error\n"+
+					`data: {"type":"error","error":{"type":"api_error","message":"upstream dropped"}}`+"\n\n")
+			},
+			send:        func(env *cooldownPolicyEnv, session string, stream bool) *httptest.ResponseRecorder { return env.sendClaude(session, true) },
+			wantErrText: `"type":"error"`,
+		},
+	}
 
-	require.Equal(t, http.StatusOK, env.sendChat("conv-stream", false).Code)
-	require.Equal(t, []string{"primary"}, env.takeHits())
-	require.Equal(t, http.StatusOK, env.sendChat("conv-other", false).Code)
-	require.Equal(t, []string{"primary"}, env.takeHits())
+	for _, tc := range protocols {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newCooldownPolicyEnv(t, "policy-after-output-"+tc.name, 2, 5, false)
+			if tc.setup != nil {
+				tc.setup(env)
+			}
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "主渠道回复") })
+			env.setBackup(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "备用渠道回复") })
 
-	env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n"+
-			"data: {\"error\":{\"message\":\"upstream dropped\",\"type\":\"server_error\"}}\n\n")
-	})
+			require.Equal(t, http.StatusOK, tc.send(env, "conv-stream", false).Code)
+			require.Equal(t, []string{"primary"}, env.takeHits())
 
-	w := env.sendChat("conv-stream", true)
-	assert.Equal(t, []string{"primary"}, env.takeHits())
-	assert.Contains(t, w.Body.String(), "写了一半")
-	assert.Contains(t, w.Body.String(), "upstream dropped")
-	assert.NotContains(t, w.Body.String(), "[DONE]")
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
+			w := tc.send(env, "conv-stream", true)
+			assert.Equal(t, []string{"primary"}, env.takeHits(), "已写出内容后本次不得重发")
+			assert.Contains(t, w.Body.String(), "写了一半")
+			assert.Contains(t, w.Body.String(), tc.wantErrText)
+			assert.NotContains(t, w.Body.String(), "[DONE]")
 
-	_, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
-	assert.False(t, cooling)
+			_, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
+			assert.True(t, cooling, "已写出内容后断流一次即应立即冷却主渠道")
 
-	env.clock.Advance(4 * time.Second)
-	w2 := env.sendChat("conv-stream-2", true)
-	assert.Equal(t, []string{"primary"}, env.takeHits())
-	assert.Contains(t, w2.Body.String(), "写了一半")
-	_, cooling = service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
-	assert.True(t, cooling)
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "主渠道回复") })
+			env.clock.Advance(10 * time.Second)
+			wNext := tc.send(env, "conv-stream", false)
+			require.Equal(t, http.StatusOK, wNext.Code, wNext.Body.String())
+			assert.Equal(t, []string{"backup"}, env.takeHits(), "冷却期内下一轮应走备用渠道")
 
-	require.Equal(t, http.StatusOK, env.sendChat("conv-other", false).Code)
-	assert.Equal(t, []string{"backup"}, env.takeHits())
+			env.clock.Advance(51 * time.Second)
+			wProbe := tc.send(env, "conv-stream", false)
+			require.Equal(t, http.StatusOK, wProbe.Code, wProbe.Body.String())
+			assert.Equal(t, []string{"primary"}, env.takeHits(), "61 秒冷却到期后试探成功应回主渠道")
+
+			wAfter := tc.send(env, "conv-stream", false)
+			require.Equal(t, http.StatusOK, wAfter.Code, wAfter.Body.String())
+			assert.Equal(t, []string{"primary"}, env.takeHits(), "试探恢复后后续请求应继续走主渠道")
+		})
+	}
 }
 
 // 主渠道先发 30 秒心跳再报 gateway_concurrency_limit：换备用成功、流完整不重复；60s 内降级走备用，60s 后回主渠道。覆盖 Responses 与 Claude 双入口。
@@ -1519,64 +1580,6 @@ func TestCooldownPolicyClaudeRealErrorCodeCongestionAllPaths(t *testing.T) {
 			assert.Equal(t, []string{"primary"}, env.takeHits(), "降级到期后应回到主渠道")
 		})
 	}
-}
-
-// 2. 长对话已写出内容后断流（偶发未冷却）：本次不重发；下一轮走备用、61 秒后回主；另一对话始终在主。
-func TestCooldownPolicyStreamFailureAfterOutputRedirectsNextTurnToBackupThenReturnsToPrimary(t *testing.T) {
-	t.Run("two_channels", func(t *testing.T) {
-		env := newCooldownPolicyEnv(t, "policy-after-output-redirect", 2, 5, false)
-
-		require.Equal(t, http.StatusOK, env.sendChat("conv-long", false).Code)
-		require.Equal(t, []string{"primary"}, env.takeHits())
-		require.Equal(t, http.StatusOK, env.sendChat("conv-other", false).Code)
-		require.Equal(t, []string{"primary"}, env.takeHits())
-
-		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n"+
-				"data: {\"error\":{\"message\":\"upstream dropped\",\"type\":\"server_error\"}}\n\n")
-		})
-
-		w := env.sendChat("conv-long", true)
-		assert.Equal(t, []string{"primary"}, env.takeHits(), "已写出内容后不得重发")
-		assert.Contains(t, w.Body.String(), "写了一半")
-		_, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
-		assert.False(t, cooling, "单次断流不冷却主渠道")
-
-		// 恢复主渠道：另一条粘性对话仍在主渠道；刚断流的长对话下一轮走备用，61 秒后回主渠道
-		env.setPrimary(nil)
-		require.Equal(t, http.StatusOK, env.sendChat("conv-other", false).Code)
-		assert.Equal(t, []string{"primary"}, env.takeHits(), "另一条对话应始终在主渠道")
-
-		env.clock.Advance(10 * time.Second)
-		require.Equal(t, http.StatusOK, env.sendChat("conv-long", false).Code)
-		assert.Equal(t, []string{"backup"}, env.takeHits(), "刚断流的长对话下一轮应去备用渠道")
-
-		env.clock.Advance(51 * time.Second)
-		require.Equal(t, http.StatusOK, env.sendChat("conv-long", false).Code)
-		assert.Equal(t, []string{"primary"}, env.takeHits(), "61 秒降级到期后应回到主渠道")
-	})
-
-	t.Run("single_channel_only_deletes_affinity", func(t *testing.T) {
-		env := newCooldownPolicyEnvWithCount(t, "policy-after-output-single", 1, 2, 5, false)
-		require.Equal(t, http.StatusOK, env.sendChat("conv-solo", false).Code)
-		require.Equal(t, []string{"primary"}, env.takeHits())
-
-		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"一半\"}}]}\n\n"+
-				"data: {\"error\":{\"message\":\"upstream dropped\",\"type\":\"server_error\"}}\n\n")
-		})
-		w := env.sendChat("conv-solo", true)
-		assert.Equal(t, []string{"primary"}, env.takeHits())
-		assert.Contains(t, w.Body.String(), "一半")
-
-		env.setPrimary(nil)
-		require.Equal(t, http.StatusOK, env.sendChat("conv-solo", false).Code)
-		assert.Equal(t, []string{"primary"}, env.takeHits())
-	})
 }
 
 // 3. 主排队 + 备一真 429（60s 冷却）+ 备二 65 秒成功后：备一冷却已过期，但主渠道为 UncooledFallback，

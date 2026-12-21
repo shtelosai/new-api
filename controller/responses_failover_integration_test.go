@@ -126,7 +126,6 @@ func TestResponsesFailoverRebindsAndSkipsCoolingChannels(t *testing.T) {
 func TestResponsesFailedStreamDoesNotBindOrAppendAnotherReply(t *testing.T) {
 	for _, terminal := range []string{`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"upstream service error"}}}` + "\n\n", ""} {
 		t.Run(fmt.Sprintf("terminal-%t", terminal != ""), func(t *testing.T) {
-			clock := newFakeCooldownClock(t)
 			var hosts []string
 			router, name, channels := setupResponsesFailoverTest(t, relayRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 				hosts = append(hosts, req.URL.Host)
@@ -139,16 +138,6 @@ func TestResponsesFailedStreamDoesNotBindOrAppendAnotherReply(t *testing.T) {
 			assert.Contains(t, w.Body.String(), `"type":"error"`)
 			assert.NotContains(t, w.Body.String(), "}{")
 			_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, name)
-			assert.False(t, cooling, "单次写出后断流按第 2 类只记时间")
-
-			// >=3 秒后再断流即确认持续故障并冷却，下一次请求直接走备用渠道。
-			clock.Advance(3 * time.Second)
-			hosts = nil
-			w2 := requestResponsesFailover(router, name, "stream-a", true)
-			assert.Equal(t, []string{"channel-9700.test"}, hosts)
-			assert.Contains(t, w2.Body.String(), "partial")
-			assert.Contains(t, w2.Body.String(), `"type":"error"`)
-			_, cooling = service.GetChannelSoftCooldown(nil, channels[0].Id, name)
 			assert.True(t, cooling)
 			hosts = nil
 			requestResponsesFailover(router, name, "stream-a", true)

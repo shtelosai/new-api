@@ -194,29 +194,22 @@ func TestRelayRetriesChatStreamWhoseFirstChunkIsAnError(t *testing.T) {
 }
 
 func TestRelayCoolsChannelWhenChatStreamFailsAfterOutput(t *testing.T) {
-	clock := newFakeCooldownClock(t)
 	modelName := uniqueRelaySoftCooldownModelName("chat-stream-late-error")
 	channels := setupRelaySoftCooldownChannels(t, modelName, 2, 3, 5)
 	useOpenAIChannels(t, channels, false)
 	partial := "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n" +
 		"data: {\"error\":{\"message\":\"upstream dropped\",\"type\":\"server_error\"}}\n\n"
 
-	reply := func(string) upstreamReply {
+	w, hosts := runOpenAIRelay(t, modelName, channels[0], true, func(string) upstreamReply {
 		return upstreamReply{status: http.StatusOK, stream: true, body: partial}
-	}
-	w, hosts := runOpenAIRelay(t, modelName, channels[0], true, reply)
+	})
 
-	// 已写出正文不能重来，只试一个渠道；客户端收到错误帧而不是成功收尾，才会续写。单次偶发断流只记时间不立即冷却。
+	// 已写出正文不能重来，只试一个渠道；但这个渠道要按故障冷却。客户端收到错误帧而不是成功收尾，才会续写。
 	assert.Equal(t, []string{"channel-9700.test"}, hosts)
 	assert.Contains(t, w.Body.String(), "写了一半")
 	assert.Contains(t, w.Body.String(), "upstream dropped")
 	assert.NotContains(t, w.Body.String(), "[DONE]")
 	_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
-	assert.False(t, cooling)
-
-	clock.Advance(3 * time.Second)
-	_, _ = runOpenAIRelay(t, modelName, channels[0], true, reply)
-	_, cooling = service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
 	assert.True(t, cooling)
 }
 
@@ -394,33 +387,25 @@ func TestRelayRetriesChatStreamBrokenBeforeOutput(t *testing.T) {
 }
 
 func TestRelayDoesNotFinishChatStreamBrokenAfterOutput(t *testing.T) {
-	clock := newFakeCooldownClock(t)
 	modelName := uniqueRelaySoftCooldownModelName("chat-stream-broken-late")
 	channels := setupRelaySoftCooldownChannels(t, modelName, 2, 3, 5)
 	useOpenAIChannels(t, channels, false)
 	partial := "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n" +
 		"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"又一段\"}}]}\n\n"
 
-	reply := func(string) upstreamReply {
+	w, hosts := runOpenAIRelay(t, modelName, channels[0], true, func(string) upstreamReply {
 		return upstreamReply{status: http.StatusOK, stream: true, body: partial, broken: true}
-	}
-	w, hosts := runOpenAIRelay(t, modelName, channels[0], true, reply)
+	})
 
-	// 出过正文才断：不重来、不补成功收尾，客户端按断流续写；持续断流（>=3s）后渠道记冷却。
+	// 出过正文才断：不重来、不补成功收尾，客户端按断流续写；渠道记冷却。
 	assert.Equal(t, []string{"channel-9700.test"}, hosts)
 	assert.Contains(t, w.Body.String(), "写了一半")
 	assert.NotContains(t, w.Body.String(), "[DONE]")
 	_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
-	assert.False(t, cooling)
-
-	clock.Advance(3 * time.Second)
-	_, _ = runOpenAIRelay(t, modelName, channels[0], true, reply)
-	_, cooling = service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
 	assert.True(t, cooling)
 }
 
 func TestRelayTreatsChatStreamWithoutFinishAsBroken(t *testing.T) {
-	clock := newFakeCooldownClock(t)
 	modelName := uniqueRelaySoftCooldownModelName("chat-stream-no-finish")
 	channels := setupRelaySoftCooldownChannels(t, modelName, 2, 3, 5)
 	useOpenAIChannels(t, channels, false)
@@ -428,10 +413,9 @@ func TestRelayTreatsChatStreamWithoutFinishAsBroken(t *testing.T) {
 	noFinish := "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n" +
 		"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"最后一段\"}}]}\n\n"
 
-	reply := func(string) upstreamReply {
+	w, hosts := runOpenAIRelay(t, modelName, channels[0], true, func(string) upstreamReply {
 		return upstreamReply{status: http.StatusOK, stream: true, body: noFinish}
-	}
-	w, hosts := runOpenAIRelay(t, modelName, channels[0], true, reply)
+	})
 
 	assert.Equal(t, []string{"channel-9700.test"}, hosts)
 	// 最后一段照样发出去，接着是客户端认得的断流错误帧，没有成功收尾。
@@ -439,11 +423,6 @@ func TestRelayTreatsChatStreamWithoutFinishAsBroken(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "upstream_stream_error")
 	assert.NotContains(t, w.Body.String(), "[DONE]")
 	_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
-	assert.False(t, cooling)
-
-	clock.Advance(3 * time.Second)
-	_, _ = runOpenAIRelay(t, modelName, channels[0], true, reply)
-	_, cooling = service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
 	assert.True(t, cooling)
 }
 
