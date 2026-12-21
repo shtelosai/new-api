@@ -122,16 +122,6 @@ func RecordAffinityUncooledFallbackCandidate(c *gin.Context, channelID int, mode
 	}))
 }
 
-// HasAffinityUncooledFallbackCandidate 判断本请求是否将指定渠道×模型记为未冷却降级候选。
-func HasAffinityUncooledFallbackCandidate(c *gin.Context, channelID int, modelName string) bool {
-	for _, item := range affinityCoolingCandidates(c) {
-		if item.ChannelID == channelID && item.ModelName == modelName && item.UncooledFallback {
-			return true
-		}
-	}
-	return false
-}
-
 func affinityCoolingCandidates(c *gin.Context) []affinityCoolingCandidate {
 	if c == nil {
 		return nil
