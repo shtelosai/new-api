@@ -14,7 +14,6 @@ import (
 	"github.com/QuantumNous/new-api/pkg/cachex"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
-	"github.com/go-redis/redis/v8"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/samber/hot"
 )
@@ -459,25 +458,6 @@ func RecordChannelFailureCooldown(c *gin.Context, channelID int, modelName strin
 	return entry.Strikes
 }
 
-func getChannelSoftCooldownEntry(ctx context.Context, key string) (ChannelSoftCooldownEntry, bool, error) {
-	cache := getChannelSoftCooldownCache()
-	if common.RedisEnabled && common.RDB != nil {
-		raw, err := common.RDB.Get(ctx, cache.FullKey(key)).Result()
-		if errors.Is(err, redis.Nil) {
-			return ChannelSoftCooldownEntry{}, false, nil
-		}
-		if err != nil {
-			return ChannelSoftCooldownEntry{}, false, err
-		}
-		entry, decErr := (cachex.JSONCodec[ChannelSoftCooldownEntry]{}).Decode(raw)
-		if decErr != nil {
-			return ChannelSoftCooldownEntry{}, false, decErr
-		}
-		return entry, true, nil
-	}
-	return cache.GetWithContext(ctx, key)
-}
-
 func GetChannelSoftCooldown(c *gin.Context, channelID int, modelName string) (entry ChannelSoftCooldownEntry, cooling bool) {
 	if !operation_setting.IsSoftFailureCooldownEnabled() {
 		return ChannelSoftCooldownEntry{}, false
@@ -489,7 +469,7 @@ func GetChannelSoftCooldown(c *gin.Context, channelID int, modelName string) (en
 	key := fmt.Sprintf("%d:%s", channelID, modelName)
 	ctx, cancel := channelSoftCooldownCacheContext(c)
 	defer cancel()
-	entry, found, err := getChannelSoftCooldownEntry(ctx, key)
+	entry, found, err := getChannelSoftCooldownCache().GetWithContext(ctx, key)
 	if err != nil && channelSoftCooldownRequestCanceled(c, err) {
 		return ChannelSoftCooldownEntry{}, false
 	}
@@ -646,19 +626,12 @@ func clearFailureWindowOnSuccess(c *gin.Context, key string, attemptStart time.T
 	cache := getChannelFailureObservationCache()
 
 	if common.RedisEnabled && common.RDB != nil {
-		fullKey := cache.FullKey(key)
-		raw, err := common.RDB.Get(ctx, fullKey).Result()
-		if errors.Is(err, redis.Nil) {
-			return nil
-		}
-		if err != nil {
+		// 没有失败记录，或本次尝试早于首次失败开始（抵消不了）：只读一次，不写。
+		obs, found, err := cache.GetWithContext(ctx, key)
+		if err != nil || !found || attemptMs <= obs.FirstFailureMs {
 			return err
 		}
-		obs, parseErr := (channelFailureObsCodec{}).Decode(raw)
-		if parseErr == nil && obs.Count > 0 && attemptMs <= obs.FirstFailureMs && nowMs-obs.FirstFailureMs <= ttlMs {
-			return nil
-		}
-		return common.RDB.Eval(ctx, clearFailureWindowScript, []string{fullKey}, attemptMs, nowMs, ttlMs).Err()
+		return common.RDB.Eval(ctx, clearFailureWindowScript, []string{cache.FullKey(key)}, attemptMs, nowMs, ttlMs).Err()
 	}
 
 	channelFailureObservationMu.Lock()
@@ -697,7 +670,7 @@ func IsChannelCoolingOrRecoveryProbe(c *gin.Context, channelID int, modelName st
 	}
 	ctx, cancel := channelSoftCooldownCacheContext(c)
 	defer cancel()
-	entry, found, err := getChannelSoftCooldownEntry(ctx, key)
+	entry, found, err := getChannelSoftCooldownCache().GetWithContext(ctx, key)
 	if err != nil {
 		if channelSoftCooldownRequestCanceled(c, err) {
 			return false, true

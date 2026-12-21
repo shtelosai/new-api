@@ -157,7 +157,7 @@ func getAffinityBindingSnapshot(c *gin.Context) (affinityBindingSnapshot, bool) 
 func peekChannelSoftCooldownExpiresAt(channelID int, modelName string, now time.Time) (time.Time, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), affinityFallbackReadTimeout)
 	defer cancel()
-	entry, found, err := getChannelSoftCooldownEntry(ctx, fmt.Sprintf("%d:%s", channelID, modelName))
+	entry, found, err := getChannelSoftCooldownCache().GetWithContext(ctx, fmt.Sprintf("%d:%s", channelID, modelName))
 	if err != nil {
 		return time.Time{}, false, err
 	}
