@@ -26,7 +26,10 @@ def main():
     binary = args.binary.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
     calls, failed = [], set()
+    calls_lock = threading.Lock()
     heartbeat_release = threading.Event()
+    cooling_hold_entered = threading.Event()
+    cooling_hold_release = threading.Event()
 
     class Upstream(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -48,8 +51,12 @@ def main():
                 raw = self.rfile.read(int(self.headers['Content-Length']))
             body = json.loads(raw)
             channel = int(self.path.split('/')[1])
-            calls.append(channel)
+            with calls_lock:
+                calls.append(channel)
             tag = body.get('input')
+            if tag == 'all-cooling-hold' and channel == 301:
+                cooling_hold_entered.set()
+                assert cooling_hold_release.wait(timeout=8), '并发全部冷却检查超时'
             heartbeat = str(tag).startswith('heartbeat-') and channel == 301
             if heartbeat:
                 # 发布制品必须先向客户端发送真实保活，才允许上游返回并发错误。
@@ -167,8 +174,11 @@ def main():
             affinity = {'enabled': True, 'switch_on_success': True, 'rules': [{'name': 'synthetic responses', 'model_regex': ['^gpt-.*$'],
                         'path_regex': ['/v1/responses'], 'key_sources': [{'type': 'gjson', 'path': 'prompt_cache_key'}],
                         'include_model_name': True, 'ttl_seconds': 3600, 'skip_retry_on_failure': True}]}
+            # 新规则的降级绑定存在 minFallbackBindingTTL=3s 保护，冷却时长设为 5 秒以便真实检验降级绑定与 5 秒到期回主语义。
+            cooldown_seconds = 5
             options = {'RetryTimes': '2', 'channel_health_setting.soft_failure_cooldown_enabled': 'true',
-                       'channel_health_setting.soft_failure_cooldown_seconds': '1', 'channel_health_setting.soft_failure_max_attempts': '3',
+                       'channel_health_setting.soft_failure_cooldown_seconds': str(cooldown_seconds),
+                       'channel_health_setting.soft_failure_max_attempts': '3',
                        'general_setting.ping_interval_enabled': 'true', 'general_setting.ping_interval_seconds': '1',
                        'channel_affinity_setting': json.dumps(affinity)}
             for key, value in affinity.items():
@@ -180,61 +190,162 @@ def main():
                 db.execute('INSERT OR REPLACE INTO options (key,value) VALUES (?,?)', (key, value))
         start()
         version = json.loads(request(base + '/api/status')[1])['data']['version']
+
+        # 1. 基线：两个对话正常粘在主渠道 301。
         assert relay('session-a')[0] == 200 and calls == [301], calls
+        assert relay('session-other')[0] == 200 and calls == [301], calls
+
+        # 2. 单次偶发 503（第 2 类）：只切换当前会话并写降级绑定，不冷却渠道 301。
+        #    改动原因：旧规则单条 503 立即冷却 301，导致 session-b 立刻绕开 301 走 302；
+        #    新规则对未写出内容的偶发 503 仅记观测计数，别的会话仍应继续走主渠道 301。
         failed.add(301)
         status, body = relay('session-a')
         assert status == 200 and calls == [301, 302], (status, calls, body)
-        assert relay('session-b')[0] == 200 and calls == [302], calls
         failed.clear()
-        # 真正等待配置的冷却窗口，用发布二进制验证时间语义。
-        time.sleep(1.2)
+        # 301 恢复后，已有会话 session-other 与新会话 session-b 均直接命中主渠道 301（且后续成功抵消观测计数）。
+        assert relay('session-other')[0] == 200 and calls == [301], calls
+        assert relay('session-b')[0] == 200 and calls == [301], calls
+        # 同时 session-a 处于 5 秒降级绑定窗口内，下一轮仍走备用 302。
         assert relay('session-a')[0] == 200 and calls == [302], calls
+
+        # 3. 持续偶发 >=3 秒才整体冷却渠道：
+        #    改动原因：新规则要求距首次偶发失败 >=3 秒仍失败且观测记录仍在，才冷却整个渠道。
+        failed.add(301)
+        status, body = relay('session-s1')
+        assert status == 200 and calls == [301, 302], (status, calls, body)
+        # 未满 3 秒再次请求，301 仍未整体冷却，新会话仍会先尝试 301 再切 302。
+        status, body = relay('session-s2')
+        assert status == 200 and calls == [301, 302], (status, calls, body)
+        # 真正等待 >=3 秒确认窗口后再次失败，触发 301 整体冷却（5 秒）。
+        time.sleep(3.2)
+        status, body = relay('session-s3')
+        assert status == 200 and calls == [301, 302], (status, calls, body)
+        # 整体冷却生效后，原本粘 301 的 session-b 与新会话 session-c 均直接绕开 301 走 302。
+        assert relay('session-b')[0] == 200 and calls == [302], calls
+        assert relay('session-c')[0] == 200 and calls == [302], calls
+
+        # 4. 冷却与降级绑定到期后试探恢复并回主渠道：
+        #    改动原因：旧规则下 session-a 改粘 302 后不再回主，只能靠新会话 session-c 试探 301；
+        #    新规则采用限时降级绑定，冷却与降级期限（5 秒）到期后，原会话本身即可重新按优先级试探并回到主渠道 301。
+        failed.clear()
+        time.sleep(cooldown_seconds + 0.3)
+        assert relay('session-a')[0] == 200 and calls == [301], calls
         assert relay('session-c')[0] == 200 and calls == [301], calls
+
+        # 5. 已写出内容后断流（partial）：本次不重发、按实际用量结算，并沿用旧规则一次即整体冷却主渠道 301。
         status, body = relay('session-c', 'partial', stream=True)
         assert status == 200 and calls == [301] and b'partial' in body and b'"type":"error"' in body, (status, calls, body)
+        # 断流一次即整体冷却 301：不仅断流会话 session-c 下一轮走 302，别的会话 session-a 也立即绕开 301 走 302。
         assert relay('session-c')[0] == 200 and calls == [302], calls
+        assert relay('session-a')[0] == 200 and calls == [302], calls
+        # 等待冷却到期，试探恢复回主渠道 301。
+        time.sleep(cooldown_seconds + 0.3)
+        assert relay('session-a')[0] == 200 and calls == [301], calls
+
+        # 6. 固定渠道不重试；双渠道持续 >=3 秒故障后进入全部冷却：
+        #    改动原因：
+        #    - 新规则下双渠道首次 503 只记观测计数不立即冷却，需 >=3 秒仍失败才双双进入冷却；
+        #    - 全部冷却时网关通过 claimCoolingFallback 仅放行单个并发请求试探最早到期的渠道（301），
+        #      同一时刻其余请求不得再打上游（直接 503）。
         failed.add(301)
         status, body = relay('fixed', fixed=True)
         assert status == 503 and calls == [301], (status, calls, body)
         failed.add(302)
-        status, body = relay('all-failed')
-        assert status == 503, (status, body)
-        status, body = relay('all-cooling')
-        assert status == 503 and calls == [], (status, calls, body)
+        status, body = relay('all-failed-1')
+        assert status == 503 and calls == [301, 302], (status, calls, body)
+        time.sleep(3.2)
+        status, body = relay('all-failed-2')
+        assert status == 503 and calls == [301, 302], (status, calls, body)
+
+        # 验证全部冷却时的单试探名额与并发短路：首个请求独占 301 试探名额，并发第二条直接 503 且不打上游。
+        calls.clear()
+        cooling_hold_entered.clear()
+        cooling_hold_release.clear()
+        probe_result = {}
+
+        def run_cooling_probe():
+            conn = http.client.HTTPConnection("127.0.0.1", int(base.rsplit(":", 1)[1]), timeout=20)
+            try:
+                headers = {'Authorization': 'Bearer sk-syntheticresponses', 'Content-Type': 'application/json',
+                           'X-Twork-Client-Version': '4.0.0', 'X-Twork-Client-Capabilities': 'model-routes-v3',
+                           'X-Twork-Route-Mode': 'model', 'X-Twork-Agent-Runtime': 'pi', 'X-Twork-Wire-Api': 'responses'}
+                conn.request('POST', '/v1/responses', json.dumps({'model': MODEL, 'input': 'all-cooling-hold', 'store': False,
+                                                                  'prompt_cache_key': 'all-cooling-probe', 'stream': False}), headers)
+                resp = conn.getresponse()
+                probe_result['status'] = resp.status
+                probe_result['body'] = resp.read()
+            finally:
+                conn.close()
+
+        probe_thread = threading.Thread(target=run_cooling_probe)
+        probe_thread.start()
+        assert cooling_hold_entered.wait(timeout=8), '全部冷却试探未进入主渠道'
+        with calls_lock:
+            calls_before_blocked = list(calls)
+        assert calls_before_blocked == [301], calls_before_blocked
+        # 并发第二条请求在试探名额被占用时应直接 503 且不新增任何上游调用。
+        conn2 = http.client.HTTPConnection("127.0.0.1", int(base.rsplit(":", 1)[1]), timeout=20)
+        try:
+            headers = {'Authorization': 'Bearer sk-syntheticresponses', 'Content-Type': 'application/json',
+                       'X-Twork-Client-Version': '4.0.0', 'X-Twork-Client-Capabilities': 'model-routes-v3',
+                       'X-Twork-Route-Mode': 'model', 'X-Twork-Agent-Runtime': 'pi', 'X-Twork-Wire-Api': 'responses'}
+            conn2.request('POST', '/v1/responses', json.dumps({'model': MODEL, 'input': 'all-cooling', 'store': False,
+                                                              'prompt_cache_key': 'all-cooling-blocked', 'stream': False}), headers)
+            resp2 = conn2.getresponse()
+            blocked_status, blocked_body = resp2.status, resp2.read()
+        finally:
+            conn2.close()
+        with calls_lock:
+            calls_after_blocked = list(calls)
+        cooling_hold_release.set()
+        probe_thread.join(timeout=10)
+        assert blocked_status == 503 and calls_after_blocked == [301], (blocked_status, calls_after_blocked, blocked_body)
+        assert probe_result.get('status') == 503 and calls == [301], (probe_result, calls)
 
         def logs():
             with sqlite3.connect(dbpath) as db:
                 return db.execute('SELECT channel_id,quota,prompt_tokens,completion_tokens FROM logs WHERE token_id=201 AND type=2 ORDER BY id').fetchall()
-        wait_until(lambda: len(logs()) == 7)
+        expected_before_hb = [301, 301, 302, 301, 301, 302, 302, 302, 302, 302, 302, 301, 301, 301, 302, 302, 301]
+        wait_until(lambda: len(logs()) == len(expected_before_hb))
         consumed = logs()
-        assert [row[0] for row in consumed] == [301,302,302,302,301,301,302], consumed
-        assert all(row[1] > 0 and row[2:] == (10,5) for row in consumed), consumed
+        assert [row[0] for row in consumed] == expected_before_hb, consumed
+        assert all(row[1] > 0 and row[2:] == (10, 5) for row in consumed), consumed
         with sqlite3.connect(dbpath) as db:
             assert db.execute('SELECT COUNT(*) FROM channel_model_disabled').fetchone()[0] == 0
-        heartbeat_cases = []
+
+        # 等待 301/302 冷却到期并恢复干净，避免首个心跳排队用例碰上恢复试探。
         failed.clear()
+        time.sleep(cooldown_seconds + 0.3)
+        assert relay('session-recover-301')[0] == 200 and calls == [301], calls
+
+        heartbeat_cases = []
         for tag in ('heartbeat-only', 'heartbeat-message', 'heartbeat-reasoning', 'heartbeat-text', 'heartbeat-tool'):
-            # 等待既有真实冷却窗口，确保每个场景都实际先请求首选渠道。
-            time.sleep(1.2)
             status, body = relay(tag, tag, stream=True)
             can_retry = tag in ('heartbeat-only', 'heartbeat-message', 'heartbeat-reasoning')
             expected = [301, 302] if can_retry else [301]
             assert status == 200 and calls == expected, (tag, status, calls, body)
+            hb_calls = list(calls)
             assert body.startswith(b': PING\n'), (tag, body)
             if can_retry:
                 assert b'"delta": "OK"' in body and b'gateway_concurrency_limit' not in body, body
                 assert b'discard-' not in body, body
+                # 改动原因：新规则下 gateway_concurrency_limit 属第 1 类排队超限，不冷却主渠道 301；
+                # 无需等待冷却窗口，另一个会话立刻就能命中主渠道 301。
+                assert relay('probe-after-' + tag)[0] == 200 and calls == [301], (tag, calls)
             else:
                 assert b'gateway_concurrency_limit' in body and b'"delta": "OK"' not in body, body
                 assert (b'partial' if tag == 'heartbeat-text' else b'call_heartbeat') in body, body
-            heartbeat_cases.append({'case': tag, 'channels': list(calls), 'real_keepalive_received': True, 'status': status})
-        wait_until(lambda: len(logs()) == 12)
+            heartbeat_cases.append({'case': tag, 'channels': hb_calls, 'real_keepalive_received': True, 'status': status})
+        expected_after_hb = expected_before_hb + [301, 302, 301, 302, 301, 302, 301, 301, 301]
+        wait_until(lambda: len(logs()) == len(expected_after_hb))
         consumed = logs()
-        assert [row[0] for row in consumed] == [301,302,302,302,301,301,302,302,302,302,301,301], consumed
-        assert all(row[1] > 0 and row[2:] == (10,5) for row in consumed), consumed
+        assert [row[0] for row in consumed] == expected_after_hb, consumed
+        assert all(row[1] > 0 and row[2:] == (10, 5) for row in consumed), consumed
         result = {'result':'PASS','version':version,'binary_sha256':hashlib.sha256(binary.read_bytes()).hexdigest(),
-                  'synthetic_only':True,'priority_failover':True,'sticky_after_recovery':True,'cooldown':True,
-                  'partial_stream_no_retry':True,'fixed_channel_no_retry':True,'no_permanent_disable':True,
+                  'synthetic_only':True,'priority_failover':True,'single_transient_no_cooldown':True,
+                  'sustained_3s_cooldown':True,'fallback_return_to_primary':True,'cooldown':True,
+                  'partial_stream_immediate_cooldown':True,'partial_stream_no_retry':True,
+                  'congestion_no_cooldown':True,'fixed_channel_no_retry':True,'no_permanent_disable':True,
                   'consume_logs':consumed,'no_duplicate_billing':True,'heartbeat_cases':heartbeat_cases}
         (args.output/'result.json').write_text(json.dumps(result,indent=2))
         print(json.dumps(result))
