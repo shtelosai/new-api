@@ -743,7 +743,7 @@ func IsChannelAffinityUsedFor(c *gin.Context, channelID int) bool {
 	return c != nil && channelID > 0 && c.GetInt(ginKeyChannelAffinityUsedChannelID) == channelID
 }
 
-// PreserveChannelAffinityOnUncooledFailover 在未冷却渠道的故障切换中保留原粘性，避免把会话写成备用渠道。
+// PreserveChannelAffinityOnUncooledFailover 在命中粘性且快速失败的切换中保留原粘性，避免把会话写成备用渠道。
 func PreserveChannelAffinityOnUncooledFailover(c *gin.Context, channelID int) {
 	if c == nil || channelID <= 0 {
 		return
@@ -753,18 +753,20 @@ func PreserveChannelAffinityOnUncooledFailover(c *gin.Context, channelID int) {
 	}
 }
 
-func ClearPreservedChannelAffinity(c *gin.Context) {
-	if c != nil {
-		c.Set(ginKeyPreserveAffinityChannelID, 0)
-	}
-}
-
-func HasPreservedAffinityForOtherChannel(c *gin.Context, channelID int) bool {
+// ClearChannelAffinityBindingForChannel 仅在未保留其他渠道粘性时删除当前会话粘性并记录日志。
+func ClearChannelAffinityBindingForChannel(c *gin.Context, channelID int) bool {
 	if c == nil {
 		return false
 	}
-	preservedID := c.GetInt(ginKeyPreserveAffinityChannelID)
-	return preservedID > 0 && preservedID != channelID
+	if preservedID := c.GetInt(ginKeyPreserveAffinityChannelID); preservedID > 0 && preservedID != channelID {
+		return false
+	}
+	c.Set(ginKeyPreserveAffinityChannelID, 0)
+	if DeleteCurrentChannelAffinityBinding(c) {
+		RecordAffinityClearedForLog(c)
+		return true
+	}
+	return false
 }
 
 func RecordChannelAffinity(c *gin.Context, channelID int) {

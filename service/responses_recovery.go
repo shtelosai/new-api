@@ -15,7 +15,7 @@ const responsesRecoveryProbeInterval = 30 * time.Second
 const responsesRecoveryProbeContextKey = "responses_recovery_probe"
 
 var responsesRecoveryMutex sync.Mutex
-var responsesRecoveryLeases = hot.NewHotCache[string, bool](hot.LRU, channelSoftCooldownCacheCapacity).WithTTL(responsesRecoveryProbeInterval).Build()
+var responsesRecoveryLeases = hot.NewHotCache[string, time.Time](hot.LRU, channelSoftCooldownCacheCapacity).WithTTL(responsesRecoveryProbeInterval).Build()
 
 type responsesRecoveryProbe struct {
 	Key   string
@@ -39,10 +39,11 @@ func allowResponsesRecoveryProbe(c *gin.Context, key string, entry ChannelSoftCo
 		allowed, err = common.RDB.SetNX(ctx, leaseKey, "1", responsesRecoveryProbeInterval).Result()
 	} else {
 		responsesRecoveryMutex.Lock()
-		_, exists, _ := responsesRecoveryLeases.Get(leaseKey)
-		allowed = !exists
+		now := CooldownNow()
+		leaseUntil, exists, _ := responsesRecoveryLeases.Get(leaseKey)
+		allowed = !exists || !leaseUntil.After(now)
 		if allowed {
-			responsesRecoveryLeases.Set(leaseKey, true)
+			responsesRecoveryLeases.Set(leaseKey, now.Add(responsesRecoveryProbeInterval))
 		}
 		responsesRecoveryMutex.Unlock()
 	}

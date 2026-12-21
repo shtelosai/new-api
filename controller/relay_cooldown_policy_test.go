@@ -488,7 +488,29 @@ func TestCooldownPolicyStreamConcurrencyLimitWithHeartbeatKeepsPrimaryAndNoStrik
 	assert.NotContains(t, w.Body.String(), "gateway_concurrency_limit")
 	assert.Equal(t, []string{"primary", "backup"}, env.takeHits())
 
-	// 再连续触发 3 次跨 >3 秒的拥挤错误，验证始终不冷却、连续次数不增加、不禁用
+	// 60s 降级期内：sess-self 直接走备用、不再撞主渠道，同时别的对话 sess-other 仍走主渠道
+	env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { writeResponsesOK(w, "主渠道回复") })
+	wOther := env.sendResponses("sess-other", true)
+	require.Equal(t, http.StatusOK, wOther.Code)
+	assert.Contains(t, wOther.Body.String(), "主渠道回复")
+	assert.Equal(t, []string{"primary"}, env.takeHits())
+
+	wSelfFallback := env.sendResponses("sess-self", true)
+	require.Equal(t, http.StatusOK, wSelfFallback.Code)
+	assert.Contains(t, wSelfFallback.Body.String(), "备用渠道回复")
+	assert.Equal(t, []string{"backup"}, env.takeHits())
+
+	// 再连续触发 3 次跨 >3 秒的拥挤错误（累计推进 >100s，超出 60s 降级期），验证始终不冷却、连续次数不增加、不禁用
+	env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+		env.mu.Lock()
+		reqCtx := env.lastGinCtx
+		env.mu.Unlock()
+		require.NoError(t, helper.PingData(reqCtx))
+		env.clock.Advance(30 * time.Second)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"gateway_concurrency_limit","message":"Concurrency limit exceeded for user, please retry later"}}}`+"\n\n")
+	})
 	for i := 0; i < 3; i++ {
 		env.clock.Advance(5 * time.Second)
 		wMore := env.sendResponses(fmt.Sprintf("sess-burst-%d", i), true)
@@ -503,19 +525,8 @@ func TestCooldownPolicyStreamConcurrencyLimitWithHeartbeatKeepsPrimaryAndNoStrik
 	require.NoError(t, err)
 	assert.False(t, disabled, "拥挤错误不能累计连续次数升级禁用")
 
-	// 主渠道不拥挤后：别的对话始终走主渠道；sess-self 在 60s 降级期内先走备用、不撞主渠道，60s 到期后回主渠道
+	// 主渠道不拥挤且 60s 降级期已过：sess-self 与 sess-other 都回到主渠道
 	env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { writeResponsesOK(w, "主渠道回复") })
-	wOther := env.sendResponses("sess-other", true)
-	require.Equal(t, http.StatusOK, wOther.Code)
-	assert.Contains(t, wOther.Body.String(), "主渠道回复")
-	assert.Equal(t, []string{"primary"}, env.takeHits())
-
-	wSelfFallback := env.sendResponses("sess-self", true)
-	require.Equal(t, http.StatusOK, wSelfFallback.Code)
-	assert.Contains(t, wSelfFallback.Body.String(), "备用渠道回复")
-	assert.Equal(t, []string{"backup"}, env.takeHits())
-
-	env.clock.Advance(61 * time.Second)
 	wSelfNext := env.sendResponses("sess-self", true)
 	require.Equal(t, http.StatusOK, wSelfNext.Code)
 	assert.Contains(t, wSelfNext.Body.String(), "主渠道回复")
@@ -1560,7 +1571,9 @@ func TestCooldownPolicyRecoveryProbeCongestionKeepsCooldownWithoutEscalation(t *
 	wOther := env.sendChat("conv-other-during-lease", false)
 	require.Equal(t, http.StatusOK, wOther.Code)
 	assert.Equal(t, []string{"backup"}, env.takeHits(), "30 秒试探间隔内其他请求应继续绕开主渠道")
-	entryAfter, coolingAfter := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
+	checkCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	checkCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	entryAfter, coolingAfter := service.GetChannelSoftCooldown(checkCtx, env.channels[0].Id, env.modelName)
 	assert.True(t, coolingAfter)
 	assert.Equal(t, entryBefore.ExpiresAt, entryAfter.ExpiresAt, "排队超限不得续冷却")
 	assert.Equal(t, 1, entryAfter.Strikes, "排队超限不得增加连续次数")

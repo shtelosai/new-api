@@ -68,23 +68,46 @@ var upstreamRequestRejectionFragments = []string{
 	"在这段对话里拒绝了回答",
 }
 
-// 上游瞬时拥挤（如 sub2api 用户并发打满或排队满）：不代表渠道坏了，不冷却渠道、不计连续失败次数。
+// 上游瞬时拥挤（账号/用户层排队打满）：不代表渠道坏了，不冷却渠道、不计连续失败次数。
 var upstreamCongestionFragments = []string{
-	"concurrency limit exceeded for",
+	"concurrency limit exceeded for user",
+	"concurrency limit exceeded for account",
 	"too many pending requests",
 }
 
+// 明确的真限流/配额耗尽码：即使上游文案带排队字样也必须按旧规则处理，不能误判成排队。
+var explicitRateLimitErrorCodes = map[string]struct{}{
+	"rate_limit_exceeded":          {},
+	"insufficient_quota":           {},
+	"tokens_limit_exceeded":        {},
+	"requests_limit_exceeded":      {},
+	"quota_exceeded":               {},
+	"exceeded_current_quota":       {},
+	"exceeded_current_quota_error": {},
+	"resource_exhausted":           {},
+}
+
 // IsUpstreamCongestionError 判断错误是否属于上游瞬时拥挤（第 1 类）。
+// 先排除硬故障（鉴权/欠费/没开通）和明确的真限流码；再认排队错误码与严格限定的排队原文。
 func IsUpstreamCongestionError(err *types.NewAPIError) bool {
 	if err == nil || err.GetErrorType() == types.ErrorTypeNewAPIError {
 		return false
 	}
+	if IsHardChannelFailure(err) {
+		return false
+	}
 	oai := err.ToOpenAIError()
-	for _, code := range []string{
+	codes := []string{
 		normalizeModelHealthText(openAIErrorCodeToString(oai.Code)),
 		normalizeModelHealthText(oai.Type),
 		normalizeModelHealthText(string(err.GetErrorCode())),
-	} {
+	}
+	for _, code := range codes {
+		if _, isRealRateLimit := explicitRateLimitErrorCodes[code]; isRealRateLimit {
+			return false
+		}
+	}
+	for _, code := range codes {
 		if code == "gateway_concurrency_limit" || code == "gateway_queue_full" {
 			return true
 		}

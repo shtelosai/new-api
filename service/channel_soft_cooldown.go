@@ -27,8 +27,8 @@ const (
 
 	// ChannelFailureConfirmWindow 偶发故障需在首次失败后持续达到该时长再失败才冷却渠道或改粘会话。
 	ChannelFailureConfirmWindow = 3 * time.Second
-	// ChannelFailureObservationTTL 首次失败时间记录保留时长。
-	ChannelFailureObservationTTL = 10 * time.Minute
+	// ChannelFailureObservationTTL 首次失败时间记录保留时长（低流量渠道坏了也能在 24 小时内确认；成功仍会清除）。
+	ChannelFailureObservationTTL = 24 * time.Hour
 
 	channelFailureObservationNamespace = "new-api:channel_failure_obs:v1"
 	channelFailureObservationCapacity  = 50_000
@@ -88,6 +88,7 @@ type channelSoftCooldownLogInfo struct {
 	CacheBackend            string
 	CacheDegraded           bool
 	AffinityCleared         bool
+	SameChannelRetried      bool
 	FailoverOutcomeRecorded bool
 }
 
@@ -276,6 +277,25 @@ func RecordAffinityClearedForLog(c *gin.Context) {
 	}
 }
 
+// RecordSoftCooldownObservedForLog 记录未冷却但判定为第 1/2 类故障的观测信息（congestion / transient）。
+func RecordSoftCooldownObservedForLog(c *gin.Context, reasonClass string) {
+	info := getOrCreateSoftCooldownLogInfo(c)
+	if info == nil {
+		return
+	}
+	if !info.Applied && reasonClass != "" {
+		info.ReasonClass = reasonClass
+	}
+}
+
+// RecordSameChannelRetriedForLog 记录本请求执行了原渠道重试。
+func RecordSameChannelRetriedForLog(c *gin.Context) {
+	info := getOrCreateSoftCooldownLogInfo(c)
+	if info != nil {
+		info.SameChannelRetried = true
+	}
+}
+
 func AppendChannelSoftCooldownAdminInfo(c *gin.Context, adminInfo map[string]interface{}) {
 	if c == nil || adminInfo == nil || !operation_setting.IsSoftFailureCooldownEnabled() {
 		return
@@ -284,7 +304,7 @@ func AppendChannelSoftCooldownAdminInfo(c *gin.Context, adminInfo map[string]int
 	if !hasInfo {
 		return
 	}
-	if !info.Applied && len(info.SkippedChannelIDs) == 0 && !info.CacheDegraded && !info.AffinityCleared {
+	if !info.Applied && len(info.SkippedChannelIDs) == 0 && !info.CacheDegraded && !info.AffinityCleared && info.ReasonClass == "" && !info.SameChannelRetried {
 		return
 	}
 	streamCommitted := common.GetContextKeyBool(c, constant.ContextKeyClaudeStreamCommitted) || TworkResponsesStreamCommitted(c)
@@ -301,6 +321,7 @@ func AppendChannelSoftCooldownAdminInfo(c *gin.Context, adminInfo map[string]int
 		"cache_degraded":            info.CacheDegraded,
 		"stream_semantic_committed": streamCommitted,
 		"affinity_cleared":          info.AffinityCleared,
+		"same_channel_retried":      info.SameChannelRetried,
 	}
 }
 
@@ -615,7 +636,7 @@ func clearFailureWindowOnSuccess(c *gin.Context, key string, attemptStart time.T
 }
 
 // IsChannelCoolingOrRecoveryProbe 判断本次失败是否发生在恢复试探中或该渠道×模型已在冷却期内（不领试探名额）。
-// 缓存出错（非客户端取消）时返回 active=true，按旧行为立即冷却，避免静默放过。
+// 缓存出错（非客户端取消）或本请求缓存已熔断时返回 active=true，按旧行为处理且不再重复访问 Redis。
 func IsChannelCoolingOrRecoveryProbe(c *gin.Context, channelID int, modelName string) (active bool, canceled bool) {
 	if !operation_setting.IsSoftFailureCooldownEnabled() || channelID <= 0 || modelName == "" {
 		return false, false
@@ -625,7 +646,7 @@ func IsChannelCoolingOrRecoveryProbe(c *gin.Context, channelID int, modelName st
 		return true, false
 	}
 	if softCooldownCacheCircuitOpen(c) {
-		return false, false
+		return true, false
 	}
 	ctx, cancel := channelSoftCooldownCacheContext(c)
 	defer cancel()
@@ -652,6 +673,7 @@ func IsChannelCoolingOrRecoveryProbe(c *gin.Context, channelID int, modelName st
 		if channelSoftCooldownRequestCanceled(c, err) {
 			return false, true
 		}
+		recordSoftCooldownCacheAccessForLog(c, true)
 		channelSoftCooldownCacheErrors.WithLabelValues("observe").Inc()
 		common.SysError(fmt.Sprintf("channel cooldown peek failed, falling back to immediate cooldown: err=%v", err))
 		return true, false
@@ -659,16 +681,20 @@ func IsChannelCoolingOrRecoveryProbe(c *gin.Context, channelID int, modelName st
 	return found && entry.ExpiresAt.After(CooldownNow()), false
 }
 
-// ObserveTransientChannelFailure 记录渠道×模型偶发失败；达到持续故障窗口或缓存出错（非客户端取消）时返回 shouldCool=true。
+// ObserveTransientChannelFailure 记录渠道×模型偶发失败；达到持续故障窗口、已熔断或缓存出错（非客户端取消）时返回 shouldCool=true。
 func ObserveTransientChannelFailure(c *gin.Context, channelID int, modelName string) (shouldCool bool, canceled bool) {
 	if !operation_setting.IsSoftFailureCooldownEnabled() || channelID <= 0 || modelName == "" {
 		return false, false
+	}
+	if softCooldownCacheCircuitOpen(c) {
+		return true, false
 	}
 	sustained, err := observeFailureWindow(c, channelFailureObsKey(channelID, modelName), CooldownNow())
 	if err != nil {
 		if channelSoftCooldownRequestCanceled(c, err) {
 			return false, true
 		}
+		recordSoftCooldownCacheAccessForLog(c, true)
 		channelSoftCooldownCacheErrors.WithLabelValues("observe").Inc()
 		common.SysError(fmt.Sprintf("channel failure observation failed, falling back to immediate cooldown: err=%v", err))
 		return true, false
@@ -676,7 +702,7 @@ func ObserveTransientChannelFailure(c *gin.Context, channelID int, modelName str
 	return sustained, false
 }
 
-// ObserveAffinityChannelFailure 记录会话粘性键×渠道的失败；达到持续故障窗口或缓存出错时返回 shouldClear=true。
+// ObserveAffinityChannelFailure 记录会话粘性键×渠道的失败；达到持续故障窗口、已熔断或缓存出错时返回 shouldClear=true。
 func ObserveAffinityChannelFailure(c *gin.Context, channelID int) (shouldClear bool, hasAffinity bool) {
 	if !operation_setting.IsSoftFailureCooldownEnabled() || channelID <= 0 {
 		return false, false
@@ -685,11 +711,15 @@ func ObserveAffinityChannelFailure(c *gin.Context, channelID int) (shouldClear b
 	if !ok || cacheKey == "" {
 		return false, false
 	}
+	if softCooldownCacheCircuitOpen(c) {
+		return true, true
+	}
 	sustained, err := observeFailureWindow(c, affinityFailureObsKey(cacheKey, channelID), CooldownNow())
 	if err != nil {
 		if channelSoftCooldownRequestCanceled(c, err) {
 			return false, true
 		}
+		recordSoftCooldownCacheAccessForLog(c, true)
 		channelSoftCooldownCacheErrors.WithLabelValues("observe").Inc()
 		common.SysError(fmt.Sprintf("affinity failure observation failed, falling back to clear affinity: err=%v", err))
 		return true, true
@@ -699,17 +729,23 @@ func ObserveAffinityChannelFailure(c *gin.Context, channelID int) (shouldClear b
 
 // ClearChannelFailureObservationsOnSuccess 尝试成功后按本次尝试开始时间清除对应的首次失败记录；记录不存在时最多一次读。
 func ClearChannelFailureObservationsOnSuccess(c *gin.Context, channelID int, modelName string, attemptStart time.Time) {
-	if !operation_setting.IsSoftFailureCooldownEnabled() || channelID <= 0 {
+	if !operation_setting.IsSoftFailureCooldownEnabled() || channelID <= 0 || softCooldownCacheCircuitOpen(c) {
 		return
 	}
 	if modelName != "" {
 		if err := clearFailureWindowOnSuccess(c, channelFailureObsKey(channelID, modelName), attemptStart); err != nil {
+			recordSoftCooldownCacheAccessForLog(c, true)
 			channelSoftCooldownCacheErrors.WithLabelValues("observe_clear").Inc()
 			common.SysError(fmt.Sprintf("clear channel failure observation failed: err=%v", err))
+			return
 		}
+	}
+	if softCooldownCacheCircuitOpen(c) {
+		return
 	}
 	if cacheKey, _, ok := getChannelAffinityContext(c); ok && cacheKey != "" {
 		if err := clearFailureWindowOnSuccess(c, affinityFailureObsKey(cacheKey, channelID), attemptStart); err != nil {
+			recordSoftCooldownCacheAccessForLog(c, true)
 			channelSoftCooldownCacheErrors.WithLabelValues("observe_clear").Inc()
 			common.SysError(fmt.Sprintf("clear affinity failure observation failed: err=%v", err))
 		}

@@ -40,6 +40,8 @@ const (
 type affinityCoolingCandidate struct {
 	ChannelID int
 	ModelName string
+	// Deadline 非零时表示该渠道未全局冷却，仅对当前会话按该期限做降级绑定（不查冷却缓存）。
+	Deadline time.Time
 }
 
 // affinityBindingSnapshot 选路时读到的绑定：缓存键、原始值、渠道与降级期限（零值表示普通绑定）。
@@ -96,6 +98,31 @@ func recordAffinityCoolingCandidate(c *gin.Context, channelID int, modelName str
 // RecordAffinityCoolingCandidate 供 distributor 在亲和渠道因冷却被拒时记下它。
 func RecordAffinityCoolingCandidate(c *gin.Context, channelID int, modelName string) {
 	recordAffinityCoolingCandidate(c, channelID, modelName)
+}
+
+// RecordAffinityFallbackCandidate 记下未全局冷却但需对当前会话临时避开的渠道及降级期限，收尾直接用该期限写入降级绑定。
+func RecordAffinityFallbackCandidate(c *gin.Context, channelID int, modelName string, deadline time.Time) {
+	if c == nil || channelID <= 0 || modelName == "" || deadline.IsZero() {
+		return
+	}
+	var list []affinityCoolingCandidate
+	if v, ok := c.Get(ginKeyAffinityCoolingCandidates); ok {
+		list, _ = v.([]affinityCoolingCandidate)
+	}
+	for i, item := range list {
+		if item.ChannelID == channelID && item.ModelName == modelName {
+			if item.Deadline.IsZero() || deadline.Before(item.Deadline) {
+				list[i].Deadline = deadline
+				c.Set(ginKeyAffinityCoolingCandidates, list)
+			}
+			return
+		}
+	}
+	c.Set(ginKeyAffinityCoolingCandidates, append(list, affinityCoolingCandidate{
+		ChannelID: channelID,
+		ModelName: modelName,
+		Deadline:  deadline,
+	}))
 }
 
 func affinityCoolingCandidates(c *gin.Context) []affinityCoolingCandidate {
@@ -164,14 +191,21 @@ func newFallbackDeadline(c *gin.Context, boundChannelID int, now time.Time) (tim
 		if !ok || priority <= boundPriority {
 			continue
 		}
-		expiresAt, cooling, err := peekChannelSoftCooldownExpiresAt(item.ChannelID, item.ModelName, now)
-		if err != nil {
-			channelSoftCooldownCacheErrors.WithLabelValues("affinity_fallback_get").Inc()
-			// 读不到就按冷却时长兜底：宁可早点回去试，也不绑满完整 TTL。
-			expiresAt, cooling = now.Add(time.Duration(operation_setting.GetSoftFailureCooldownSeconds())*time.Second), true
-		}
-		if !cooling {
-			expiresAt = now
+		var expiresAt time.Time
+		if !item.Deadline.IsZero() {
+			expiresAt = item.Deadline
+		} else {
+			var cooling bool
+			var err error
+			expiresAt, cooling, err = peekChannelSoftCooldownExpiresAt(item.ChannelID, item.ModelName, now)
+			if err != nil {
+				channelSoftCooldownCacheErrors.WithLabelValues("affinity_fallback_get").Inc()
+				// 读不到就按冷却时长兜底：宁可早点回去试，也不绑满完整 TTL。
+				expiresAt, cooling = now.Add(time.Duration(operation_setting.GetSoftFailureCooldownSeconds())*time.Second), true
+			}
+			if !cooling {
+				expiresAt = now
+			}
 		}
 		if !found || expiresAt.Before(deadline) {
 			deadline, found = expiresAt, true
