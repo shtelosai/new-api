@@ -214,7 +214,7 @@ func affinityBindingValue(c *gin.Context, cacheKey string, boundChannelID int, f
 	if c == nil || boundChannelID <= 0 || boundChannelID >= affinityDeadlineFactor || !operation_setting.IsSoftFailureCooldownEnabled() {
 		return plain, true
 	}
-	now := time.Now()
+	now := CooldownNow()
 	deadline, fallback := newFallbackDeadline(c, boundChannelID, now)
 	if !fallback {
 		// 本请求是靠同一个键上的降级绑定选到这个渠道的：续绑沿用同一期限。

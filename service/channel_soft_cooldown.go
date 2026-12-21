@@ -34,6 +34,9 @@ var (
 	channelSoftCooldownCacheOnce sync.Once
 	channelSoftCooldownCache     *cachex.HybridCache[ChannelSoftCooldownEntry]
 
+	cooldownClockMu sync.RWMutex
+	cooldownClock   = time.Now
+
 	channelSoftCooldownApplied = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "newapi_channel_soft_cooldown_applied_total",
@@ -329,6 +332,29 @@ func getChannelSoftCooldownCache() *cachex.HybridCache[ChannelSoftCooldownEntry]
 	return channelSoftCooldownCache
 }
 
+func CooldownNow() time.Time {
+	cooldownClockMu.RLock()
+	clock := cooldownClock
+	cooldownClockMu.RUnlock()
+	return clock()
+}
+
+func SetCooldownClockForTest(fn func() time.Time) func() {
+	cooldownClockMu.Lock()
+	previous := cooldownClock
+	if fn != nil {
+		cooldownClock = fn
+	} else {
+		cooldownClock = time.Now
+	}
+	cooldownClockMu.Unlock()
+	return func() {
+		cooldownClockMu.Lock()
+		cooldownClock = previous
+		cooldownClockMu.Unlock()
+	}
+}
+
 func RecordChannelSoftCooldown(c *gin.Context, channelID int, modelName string, statusCode int, errorClass string) {
 	RecordChannelFailureCooldown(c, channelID, modelName, statusCode, errorClass)
 }
@@ -344,7 +370,7 @@ func RecordChannelFailureCooldown(c *gin.Context, channelID int, modelName strin
 
 	seconds := operation_setting.GetSoftFailureCooldownSeconds()
 	ttl := time.Duration(seconds) * time.Second
-	now := time.Now()
+	now := CooldownNow()
 	errorClass = classifyChannelSoftCooldownError(statusCode, errorClass)
 	entry := ChannelSoftCooldownEntry{
 		ProbeAfterExpiry: ChannelFailoverEligible(c),
@@ -423,10 +449,11 @@ func GetChannelSoftCooldown(c *gin.Context, channelID int, modelName string) (en
 	if !found {
 		return ChannelSoftCooldownEntry{}, false
 	}
-	if !entry.ExpiresAt.After(time.Now()) {
+	now := CooldownNow()
+	if !entry.ExpiresAt.After(now) {
 		if entry.ProbeAfterExpiry && ChannelFailoverEligible(c) && !allowResponsesRecoveryProbe(c, key, entry) {
 			// 不改 ExpiresAt：试探名额与恢复确认都按它认同一次故障，改了会让并发请求各拿一个名额。
-			entry.WaitUntil = time.Now().Add(responsesRecoveryProbeInterval)
+			entry.WaitUntil = now.Add(responsesRecoveryProbeInterval)
 			return entry, true
 		}
 		return ChannelSoftCooldownEntry{}, false
