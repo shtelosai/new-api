@@ -54,3 +54,39 @@ func TestSetEventStreamHeadersBoundsStreamWritesByBudget(t *testing.T) {
 	assert.False(t, recorder.deadlines[0].Before(before.Add(streamWriteTimeout+450*time.Second)))
 	assert.Contains(t, recorder.Body.String(), "data: AAAA")
 }
+
+type outerResponseWriter struct {
+	gin.ResponseWriter
+}
+
+func (w *outerResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func TestPingBytesWrittenAndEventStreamHeadersSet(t *testing.T) {
+	t.Run("未设 SSE 头时不统计心跳字节", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		assert.False(t, EventStreamHeadersSet(c))
+		require.NoError(t, PingData(c))
+		assert.Equal(t, int64(0), PingBytesWritten(c))
+	})
+
+	t.Run("多次心跳累计且穿透外层 Unwrap", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		SetEventStreamHeaders(c)
+		assert.True(t, EventStreamHeadersSet(c))
+
+		require.NoError(t, PingData(c))
+		assert.Equal(t, int64(len(": PING\n\n")), PingBytesWritten(c))
+
+		// 模拟外层中间件继续包装 c.Writer。
+		c.Writer = &outerResponseWriter{ResponseWriter: c.Writer}
+		require.NoError(t, PingData(c))
+		assert.Equal(t, int64(2*len(": PING\n\n")), PingBytesWritten(c))
+		assert.Equal(t, 2*len(": PING\n\n"), c.Writer.Size())
+
+		// 重复调用 SetEventStreamHeaders 不重置计数。
+		SetEventStreamHeaders(c)
+		assert.Equal(t, int64(2*len(": PING\n\n")), PingBytesWritten(c))
+	})
+}
