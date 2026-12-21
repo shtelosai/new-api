@@ -1,12 +1,10 @@
 package controller
 
 import (
-	"context"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/QuantumNous/new-api/model"
 	"github.com/stretchr/testify/assert"
@@ -14,14 +12,6 @@ import (
 )
 
 func TestResponsesAffinityAuditRebindsAfterLowerPriorityFails(t *testing.T) {
-	clock := newFakeCooldownClock(t)
-	origWait := sameChannelRetryWait
-	sameChannelRetryWait = func(ctx context.Context, d time.Duration) bool {
-		clock.Advance(d)
-		return ctx.Err() == nil
-	}
-	t.Cleanup(func() { sameChannelRetryWait = origWait })
-
 	var hosts []string
 	broken := false
 	router, name, channels := setupResponsesFailoverTest(t, relayRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
@@ -53,15 +43,8 @@ func TestResponsesAffinityAuditRebindsAfterLowerPriorityFails(t *testing.T) {
 		require.NoError(t, model.DB.Model(table).Where(column+" = ?", channels[2].Id).Update("priority", 1).Error)
 	}
 	model.InitChannelCache()
-	// 单条偶发 503 只记时间、先原渠道重试再切换，不立即拆掉原粘性；>=3 秒持续故障后才冷却并改粘高优先级渠道。
 	hosts = nil
 	broken = true
-	initialFail := requestResponsesFailover(router, name, "affinity-priority-audit", false)
-	require.Equal(t, 200, initialFail.Code, initialFail.Body.String())
-	assert.Equal(t, []string{"channel-9702.test", "channel-9702.test", "channel-9700.test"}, hosts)
-
-	clock.Advance(3 * time.Second)
-	hosts = nil
 	second := requestResponsesFailover(router, name, "affinity-priority-audit", false)
 	require.Equal(t, 200, second.Code, second.Body.String())
 	assert.Equal(t, []string{"channel-9702.test", "channel-9700.test"}, hosts)

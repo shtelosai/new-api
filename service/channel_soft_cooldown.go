@@ -389,6 +389,16 @@ func SetCooldownClockForTest(fn func() time.Time) func() {
 	}
 }
 
+// ResetSoftCooldownAndAffinityCachesForTest 供跨包测试在切换 miniredis 时重建绑定到 common.RDB 的混合缓存。
+func ResetSoftCooldownAndAffinityCachesForTest() {
+	channelSoftCooldownCache = nil
+	channelSoftCooldownCacheOnce = sync.Once{}
+	channelFailureObservationCache = nil
+	channelFailureObservationOnce = sync.Once{}
+	channelAffinityCache = nil
+	channelAffinityCacheOnce = sync.Once{}
+}
+
 func RecordChannelSoftCooldown(c *gin.Context, channelID int, modelName string, statusCode int, errorClass string) {
 	RecordChannelFailureCooldown(c, channelID, modelName, statusCode, errorClass)
 }

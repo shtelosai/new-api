@@ -59,7 +59,7 @@ func TestFailureClassificationCategories(t *testing.T) {
 	}{
 		{
 			name:           "第1类: gateway_concurrency_limit code",
-			err:            upstream(http.StatusBadGateway, "server_error", "gateway_concurrency_limit", "Concurrency limit exceeded for user, please retry later"),
+			err:            upstream(http.StatusBadGateway, "server_error", "gateway_concurrency_limit", "Concurrency limit exceeded for account, please retry later"),
 			wantCongestion: true,
 		},
 		{
@@ -68,36 +68,42 @@ func TestFailureClassificationCategories(t *testing.T) {
 			wantCongestion: true,
 		},
 		{
-			name:           "第1类: 仅原文 concurrency limit exceeded for user",
-			err:            types.WithClaudeError(types.ClaudeError{Type: "rate_limit_error", Message: "Concurrency limit exceeded for user"}, http.StatusInternalServerError),
+			name:           "第1类: Claude 流内 gateway_concurrency_limit",
+			err:            types.WithClaudeError(types.ClaudeError{Type: "gateway_concurrency_limit", Message: "queue full"}, http.StatusInternalServerError),
 			wantCongestion: true,
 		},
 		{
-			name:           "第1类: 仅原文 concurrency limit exceeded for account",
-			err:            types.WithClaudeError(types.ClaudeError{Type: "rate_limit_error", Message: "Concurrency limit exceeded for account"}, http.StatusInternalServerError),
-			wantCongestion: true,
+			name: "无错误码的纯文本 too many pending requests（429）按第3类走旧规则",
+			err:  upstream(http.StatusTooManyRequests, "rate_limit_error", "", "Too many pending requests, try later"),
 		},
 		{
-			name:           "第1类: 仅原文 too many pending requests",
-			err:            upstream(http.StatusTooManyRequests, "rate_limit_error", "", "Too many pending requests, try later"),
-			wantCongestion: true,
+			name:          "无错误码的纯文本 concurrency limit exceeded for user（500）不按第1类、按第2类偶发处理",
+			err:           upstream(http.StatusInternalServerError, "server_error", "", "Concurrency limit exceeded for user"),
+			wantTransient: true,
 		},
 		{
 			name: "第3类: 429 rate_limit_exceeded 带 organization 并发文案不算排队",
 			err:  upstream(http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Concurrency limit exceeded for organization"),
 		},
 		{
-			name: "第3类: 429 insufficient_quota 带 too many pending requests 不算排队",
-			err:  upstream(http.StatusTooManyRequests, "rate_limit_error", "insufficient_quota", "Too many pending requests"),
+			name: "第3类: Responses SSE 502 code=requests_limit_exceeded 排除出偶发",
+			err:  upstream(http.StatusBadGateway, "server_error", "requests_limit_exceeded", "Too many requests"),
 		},
 		{
-			name: "第3类: 402 billing_error 带 too many pending requests 属于硬故障不算排队",
+			name: "第3类: 500 code=tokens_limit_exceeded 排除出偶发",
+			err:  upstream(http.StatusInternalServerError, "server_error", "tokens_limit_exceeded", "Token limit exceeded"),
+		},
+		{
+			name: "第3类: 502 code=resource_exhausted 排除出偶发",
+			err:  upstream(http.StatusBadGateway, "server_error", "resource_exhausted", "Resource exhausted"),
+		},
+		{
+			name: "第3类: 502 code=insufficient_quota 排除出偶发",
+			err:  upstream(http.StatusBadGateway, "server_error", "insufficient_quota", "Quota exceeded"),
+		},
+		{
+			name: "第3类: 402 billing_error 带 too many pending requests 属于硬故障",
 			err:  upstream(http.StatusPaymentRequired, "billing_error", "", "Too many pending requests"),
-		},
-		{
-			name:          "第2类: 500 带未列名的 concurrency limit exceeded for organization 不算排队",
-			err:           upstream(http.StatusInternalServerError, "server_error", "", "Concurrency limit exceeded for organization"),
-			wantTransient: true,
 		},
 		{
 			name:          "第2类: 500 server_error",
@@ -135,10 +141,6 @@ func TestFailureClassificationCategories(t *testing.T) {
 		{
 			name: "第3类: 401 鉴权失败",
 			err:  upstream(http.StatusUnauthorized, "authentication_error", "invalid_api_key", "invalid key"),
-		},
-		{
-			name: "第3类: 402 欠费",
-			err:  upstream(http.StatusPaymentRequired, "billing_error", "billing_not_active", "payment required"),
 		},
 		{
 			name: "第3类: 渠道配置错误",
@@ -183,16 +185,18 @@ func TestFailureObservationWindowLocalAndRedis(t *testing.T) {
 				origRDB := common.RDB
 				common.RDB = rdb
 				common.RedisEnabled = true
+				ResetSoftCooldownAndAffinityCachesForTest()
 				t.Cleanup(func() {
 					common.RDB = origRDB
 					common.RedisEnabled = false
+					ResetSoftCooldownAndAffinityCachesForTest()
 					_ = rdb.Close()
 				})
 			}
 
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-			key := "test-obs-" + name
+			key := "test-obs-counter-" + name
 
 			// 成功路径记录不存在时：最多 1 次读、0 次写。
 			require.NoError(t, clearFailureWindowOnSuccess(c, key, now))
@@ -200,19 +204,15 @@ func TestFailureObservationWindowLocalAndRedis(t *testing.T) {
 				assert.Equal(t, []string{"get"}, hook.take(), "记录不存在时成功路径只能有一次 GET，不能写操作")
 			}
 
-			// 首次失败只记时间，不触发。
+			// 失败 +1，成功 -1：连续 2 次失败（count=2）后 1 次成功减到 1（不删记录），满 3 秒再失败即触发冷却。
 			sustained, err := observeFailureWindow(c, key, now)
 			require.NoError(t, err)
 			assert.False(t, sustained)
+			sustained, err = observeFailureWindow(c, key, now.Add(200*time.Millisecond))
+			require.NoError(t, err)
+			assert.False(t, sustained)
 
-			// 同一秒内多次失败不重置首次失败时间，也不触发。
-			for _, offset := range []time.Duration{200 * time.Millisecond, 900 * time.Millisecond, 2900 * time.Millisecond} {
-				sustained, err = observeFailureWindow(c, key, now.Add(offset))
-				require.NoError(t, err)
-				assert.False(t, sustained)
-			}
-
-			// 早先开始的旧请求成功不能清掉首次失败记录，且不发起写操作。
+			// 早先开始的旧请求成功不能减计数，且不写 Redis。
 			if hook != nil {
 				hook.take()
 			}
@@ -221,24 +221,28 @@ func TestFailureObservationWindowLocalAndRedis(t *testing.T) {
 				assert.Equal(t, []string{"get"}, hook.take(), "旧请求成功只读不写")
 			}
 
-			// 距首次失败满 3 秒（未重置首次时间）即确认并删键。
+			// 1 次新成功将 count 从 2 减到 1（不删记录）；满 3 秒后再失败确认冷却并删键。
+			require.NoError(t, clearFailureWindowOnSuccess(c, key, now.Add(400*time.Millisecond)))
 			sustained, err = observeFailureWindow(c, key, now.Add(ChannelFailureConfirmWindow))
 			require.NoError(t, err)
-			assert.True(t, sustained)
+			assert.True(t, sustained, "count 未归零，满 3 秒再失败应确认冷却")
 
-			// 删键后下一次失败重新开始计数。
+			// 同一秒 5 次失败后 5 次新成功将计数减到 0 并删键，之后再失败视为新的首次失败。
+			burstKey := "test-obs-burst-" + name
 			now = now.Add(10 * time.Second)
-			sustained, err = observeFailureWindow(c, key, now)
+			for i := 0; i < 5; i++ {
+				sustained, err = observeFailureWindow(c, burstKey, now.Add(time.Duration(i)*100*time.Millisecond))
+				require.NoError(t, err)
+				assert.False(t, sustained)
+			}
+			for i := 0; i < 5; i++ {
+				require.NoError(t, clearFailureWindowOnSuccess(c, burstKey, now.Add(time.Duration(600+i*100)*time.Millisecond)))
+			}
+			sustained, err = observeFailureWindow(c, burstKey, now.Add(4*time.Second))
 			require.NoError(t, err)
-			assert.False(t, sustained)
+			assert.False(t, sustained, "5 次失败被 5 次成功抵消归零后，再次失败视为新的首次失败")
 
-			// 首次失败之后才开始的请求成功会清除记录。
-			require.NoError(t, clearFailureWindowOnSuccess(c, key, now.Add(500*time.Millisecond)))
-			sustained, err = observeFailureWindow(c, key, now.Add(5*time.Second))
-			require.NoError(t, err)
-			assert.False(t, sustained, "记录被后续成功清除后，再次失败视为新的首次失败")
-
-			// 记录超过 24 小时视为过期，重新开始计数；相隔 1 小时未过期仍能确认持续故障。
+			// 保留期 24 小时：相隔 1 小时无成功仍确认冷却；超过 24 小时视为过期。
 			assert.Equal(t, 24*time.Hour, ChannelFailureObservationTTL)
 			ttlKey := "test-obs-ttl-" + name
 			now = now.Add(10 * time.Second)
@@ -260,7 +264,7 @@ func TestFailureObservationWindowLocalAndRedis(t *testing.T) {
 	}
 }
 
-func TestFailureObservationRedisErrorFallsBackToLegacyCooldown(t *testing.T) {
+func TestFailureObservationRedisErrorCircuitBreaksObserveClearAndFallback(t *testing.T) {
 	setupChannelSoftCooldownTest(t, true, 60)
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
@@ -269,34 +273,39 @@ func TestFailureObservationRedisErrorFallsBackToLegacyCooldown(t *testing.T) {
 	origRDB := common.RDB
 	common.RDB = rdb
 	common.RedisEnabled = true
+	ResetSoftCooldownAndAffinityCachesForTest()
 	t.Cleanup(func() {
 		common.RDB = origRDB
 		common.RedisEnabled = false
+		ResetSoftCooldownAndAffinityCachesForTest()
 		_ = rdb.Close()
 	})
+	withAffinityPriorities(t, map[int]int64{9801: 10, 9802: 5})
 
 	// 关闭 miniredis 模拟 Redis 故障。
 	mr.Close()
 
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-	setChannelAffinityContext(c, channelAffinityMeta{CacheKey: "new-api:channel_affinity:v1:rule:sess"})
 
-	// 第一次出错打开请求级熔断并兜底走旧行为；同一请求后续观察/清除/冷却不再重复访问 Redis。
+	// 第一次出错打开请求级熔断并兜底走旧行为；同一请求后续观察、清除、冷却及收尾 newFallbackDeadline 均不再访问 Redis。
 	shouldCool, canceled := ObserveTransientChannelFailure(c, 9801, "redis-err-model")
 	assert.False(t, canceled)
 	assert.True(t, shouldCool, "Redis 出错时必须按旧行为立即冷却，不能静默放过")
 	assert.Len(t, hook.take(), 1, "首次 Redis 出错后应立即熔断")
 
-	shouldClear, hasAffinity := ObserveAffinityChannelFailure(c, 9801)
-	assert.True(t, hasAffinity)
-	assert.True(t, shouldClear, "熔断后仍按旧行为清理粘性")
-
 	active, canceled := IsChannelCoolingOrRecoveryProbe(c, 9801, "redis-err-model")
 	assert.False(t, canceled)
-	assert.True(t, active, "熔断后探测冷却状态按旧行为走立即冷却路径")
+	assert.True(t, active)
 
 	RecordChannelSoftCooldown(c, 9801, "redis-err-model", http.StatusInternalServerError, "server_error")
 	ClearChannelFailureObservationsOnSuccess(c, 9801, "redis-err-model", time.Now())
-	assert.Empty(t, hook.take(), "同一请求 Redis 出错一次后不得再重复访问 Redis")
+
+	// 收尾 newFallbackDeadline：记入常规冷却候选后调用，已熔断时应直接走兜底时长且不访问 Redis。
+	RecordAffinityCoolingCandidate(c, 9801, "redis-err-model")
+	now := CooldownNow()
+	deadline, ok := newFallbackDeadline(c, 9802, now)
+	assert.True(t, ok, "熔断后收尾应走兜底时长返回降级期限")
+	assert.Equal(t, now.Add(60*time.Second), deadline)
+	assert.Empty(t, hook.take(), "同一请求 Redis 出错一次后，观察、清除与收尾均不得再访问 Redis")
 }
