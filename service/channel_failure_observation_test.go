@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
@@ -51,6 +52,14 @@ func TestFailureClassificationCategories(t *testing.T) {
 	upstream := func(status int, errType, code, msg string) *types.NewAPIError {
 		return types.WithOpenAIError(types.OpenAIError{Type: errType, Code: code, Message: msg}, status)
 	}
+	parseClaudeErr := func(raw string, status int) *types.NewAPIError {
+		var resp dto.ClaudeResponse
+		require.NoError(t, common.UnmarshalJsonStr(raw, &resp))
+		ce := resp.GetClaudeError()
+		require.NotNil(t, ce)
+		return types.WithClaudeError(*ce, status)
+	}
+
 	tests := []struct {
 		name           string
 		err            *types.NewAPIError
@@ -68,8 +77,13 @@ func TestFailureClassificationCategories(t *testing.T) {
 			wantCongestion: true,
 		},
 		{
-			name:           "第1类: Claude 流内 gateway_concurrency_limit",
-			err:            types.WithClaudeError(types.ClaudeError{Type: "gateway_concurrency_limit", Message: "queue full"}, http.StatusInternalServerError),
+			name:           "第1类: Claude 真实报文 type=rate_limit_error 且 code=gateway_concurrency_limit",
+			err:            parseClaudeErr(`{"type":"error","error":{"type":"rate_limit_error","code":"gateway_concurrency_limit","message":"Concurrency limit exceeded for account"}}`, http.StatusInternalServerError),
+			wantCongestion: true,
+		},
+		{
+			name:           "第1类: Claude 真实报文 type=rate_limit_error 且 code=gateway_queue_full",
+			err:            parseClaudeErr(`{"type":"error","error":{"type":"rate_limit_error","code":"gateway_queue_full","message":"Too many pending requests"}}`, http.StatusInternalServerError),
 			wantCongestion: true,
 		},
 		{
@@ -162,6 +176,19 @@ func TestFailureClassificationCategories(t *testing.T) {
 			assert.Equal(t, tc.wantTransient, IsTransientChannelFailure(tc.err))
 		})
 	}
+
+	t.Run("Claude 错误序列化仅在上游自带 code 时包含 code 字段", func(t *testing.T) {
+		withoutCode := parseClaudeErr(`{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}`, http.StatusTooManyRequests)
+		rawWithout, err := common.Marshal(withoutCode.ToClaudeError())
+		require.NoError(t, err)
+		assert.NotContains(t, string(rawWithout), `"code"`)
+
+		withCode := parseClaudeErr(`{"type":"error","error":{"type":"rate_limit_error","code":"gateway_concurrency_limit","message":"Concurrency limit exceeded for account"}}`, http.StatusInternalServerError)
+		rawWith, err := common.Marshal(withCode.ToClaudeError())
+		require.NoError(t, err)
+		assert.Contains(t, string(rawWith), `"code":"gateway_concurrency_limit"`)
+		assert.Contains(t, string(rawWith), `"type":"rate_limit_error"`)
+	})
 }
 
 func TestFailureObservationWindowLocalAndRedis(t *testing.T) {
@@ -260,6 +287,22 @@ func TestFailureObservationWindowLocalAndRedis(t *testing.T) {
 			sustained, err = observeFailureWindow(c, expiredKey, now.Add(ChannelFailureObservationTTL+time.Second))
 			require.NoError(t, err)
 			assert.False(t, sustained, "超过 24 小时保留期的旧记录不能触发冷却")
+
+			// 写入渠道冷却时同时删除失败观察记录，恢复后单条偶发失败不能借旧记录立即再冷却。
+			now = now.Add(10 * time.Second)
+			cooldownModel := "obs-cleared-by-cooldown-" + name
+			shouldCool, canceled := ObserveTransientChannelFailure(c, 9810, cooldownModel)
+			require.False(t, canceled)
+			assert.False(t, shouldCool)
+
+			now = now.Add(time.Second)
+			strikes := RecordChannelFailureCooldown(c, 9810, cooldownModel, http.StatusTooManyRequests, "rate_limit_error")
+			assert.Equal(t, 1, strikes)
+
+			now = now.Add(65 * time.Second)
+			shouldCool, canceled = ObserveTransientChannelFailure(c, 9810, cooldownModel)
+			require.False(t, canceled)
+			assert.False(t, shouldCool, "写入冷却应同时清掉旧观察记录，恢复后单条偶发失败不得立即再冷却")
 		})
 	}
 }
