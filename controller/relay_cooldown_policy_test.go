@@ -170,6 +170,14 @@ func newCooldownPolicyEnv(t *testing.T, modelPrefix string, retryTimes int, maxA
 			IncludeRuleName:    true,
 			SkipRetryOnFailure: true,
 		},
+		{
+			Name:              "policy-claude",
+			ModelRegex:        []string{"^" + modelName + "$"},
+			PathRegex:         []string{"^/v1/messages$"},
+			KeySources:        []operation_setting.ChannelAffinityKeySource{{Type: "gjson", Path: "metadata.user_id"}},
+			IncludeUsingGroup: true,
+			IncludeRuleName:   true,
+		},
 	}
 	t.Cleanup(func() {
 		*affinitySetting = origAffinity
@@ -190,6 +198,7 @@ func newCooldownPolicyEnv(t *testing.T, modelPrefix string, retryTimes int, maxA
 	router.Use(middleware.Distribute())
 	router.POST("/v1/chat/completions", func(c *gin.Context) { Relay(c, types.RelayFormatOpenAI) })
 	router.POST("/v1/responses", func(c *gin.Context) { Relay(c, types.RelayFormatOpenAIResponses) })
+	router.POST("/v1/messages", func(c *gin.Context) { Relay(c, types.RelayFormatClaude) })
 	env.router = router
 	return env
 }
@@ -207,6 +216,15 @@ func (e *cooldownPolicyEnv) enableTworkResponses() {
 			ModelId:   e.modelName,
 			ChannelId: ch.Id,
 		}).Error)
+	}
+	model.InitChannelCache()
+}
+
+func (e *cooldownPolicyEnv) enableAnthropicChannels() {
+	e.t.Helper()
+	for _, ch := range e.channels {
+		ch.Type = constant.ChannelTypeAnthropic
+		require.NoError(e.t, model.DB.Model(ch).Update("type", constant.ChannelTypeAnthropic).Error)
 	}
 	model.InitChannelCache()
 }
@@ -274,6 +292,39 @@ func (e *cooldownPolicyEnv) sendResponses(session string, stream bool) *httptest
 	w := httptest.NewRecorder()
 	e.router.ServeHTTP(w, req)
 	return w
+}
+
+func (e *cooldownPolicyEnv) sendClaude(session string, stream bool) *httptest.ResponseRecorder {
+	body := fmt.Sprintf(`{"model":%q,"max_tokens":64,"stream":%t,"metadata":{"user_id":%q},"messages":[{"role":"user","content":"hello"}]}`, e.modelName, stream, session)
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	e.router.ServeHTTP(w, req)
+	return w
+}
+
+func writeResponsesStreamOK(w http.ResponseWriter, text string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, fmt.Sprintf("data: {\"type\":\"response.output_text.delta\",\"delta\":%q}\n\n", text)+
+		"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n")
+}
+
+func writeClaudeStreamOK(w http.ResponseWriter, text string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, "event: message_start\n"+
+		`data: {"type":"message_start","message":{"id":"msg_ok","type":"message","role":"assistant","model":"claude-test","content":[],"stop_reason":null,"usage":{"input_tokens":5,"output_tokens":1}}}`+"\n\n"+
+		"event: content_block_start\n"+
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`+"\n\n"+
+		"event: content_block_delta\n"+
+		fmt.Sprintf(`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%q}}`, text)+"\n\n"+
+		"event: content_block_stop\n"+
+		`data: {"type":"content_block_stop","index":0}`+"\n\n"+
+		"event: message_delta\n"+
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}`+"\n\n"+
+		"event: message_stop\n"+
+		`data: {"type":"message_stop"}`+"\n\n")
 }
 
 func writeOpenAIChatOK(w http.ResponseWriter, content string) {
@@ -809,4 +860,281 @@ func TestCooldownPolicyStreamFailureAfterOutputNeverResends(t *testing.T) {
 	wOther := env.sendChat("conv-other", false)
 	require.Equal(t, http.StatusOK, wOther.Code)
 	assert.Equal(t, []string{"backup"}, env.takeHits())
+}
+
+// 主渠道先发 30 秒心跳（假时钟推进）再在流内报 gateway_concurrency_limit：
+// 不在原渠道重试，换备用渠道成功；客户端收到一条完整且不重复的流；粘性仍是主渠道。覆盖 Responses 与 Claude 入口。
+func TestCooldownPolicyHeartbeat30sConcurrencyLimitFailsOverCleanly(t *testing.T) {
+	t.Run("responses", func(t *testing.T) {
+		env := newCooldownPolicyEnv(t, "policy-hb30-responses", 2, 5, false)
+		env.enableTworkResponses()
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { writeResponsesStreamOK(w, "主渠道回复") })
+		env.setBackup(func(w http.ResponseWriter, _ *http.Request) { writeResponsesStreamOK(w, "备用渠道完整回复") })
+
+		// 建立粘性
+		require.Equal(t, http.StatusOK, env.sendResponses("sess-hb30-resp", true).Code)
+		require.Equal(t, []string{"primary"}, env.takeHits())
+		env.takeWaits()
+
+		// 主渠道发送 30 秒心跳（假时钟推进，不真实 sleep）后流内报 gateway_concurrency_limit
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+			env.mu.Lock()
+			reqCtx := env.lastGinCtx
+			env.mu.Unlock()
+			helper.SetEventStreamHeaders(reqCtx)
+			for i := 0; i < 3; i++ {
+				require.NoError(t, helper.PingData(reqCtx))
+				env.clock.Advance(10 * time.Second)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"gateway_concurrency_limit","message":"Concurrency limit exceeded for user, please retry later"}}}`+"\n\n")
+		})
+
+		w := env.sendResponses("sess-hb30-resp", true)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, []string{"primary", "backup"}, env.takeHits(), ">=5s 慢失败不在原渠道重试，直接换备用")
+		assert.Empty(t, env.takeWaits())
+
+		raw := w.Body.String()
+		assert.Contains(t, raw, ": PING\n\n")
+		assert.NotContains(t, raw, "gateway_concurrency_limit")
+		frames := assertValidSSEFrames(t, raw)
+		require.NotEmpty(t, frames)
+		for _, f := range frames {
+			assert.NotEqual(t, "error", f.event)
+		}
+		assert.Equal(t, 1, strings.Count(raw, "备用渠道完整回复"), "客户端正文不能重复")
+		assert.Equal(t, 1, strings.Count(raw, `"response.completed"`), "客户端只能收到一次完整结束事件")
+
+		// 粘性仍是主渠道
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { writeResponsesStreamOK(w, "主渠道回复") })
+		wNext := env.sendResponses("sess-hb30-resp", true)
+		require.Equal(t, http.StatusOK, wNext.Code)
+		assert.Equal(t, []string{"primary"}, env.takeHits())
+		assert.Contains(t, wNext.Body.String(), "主渠道回复")
+	})
+
+	t.Run("claude", func(t *testing.T) {
+		env := newCooldownPolicyEnv(t, "policy-hb30-claude", 2, 5, false)
+		env.enableAnthropicChannels()
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { writeClaudeStreamOK(w, "主渠道回复") })
+		env.setBackup(func(w http.ResponseWriter, _ *http.Request) { writeClaudeStreamOK(w, "备用渠道完整回复") })
+
+		// 建立粘性
+		require.Equal(t, http.StatusOK, env.sendClaude("sess-hb30-claude", true).Code)
+		require.Equal(t, []string{"primary"}, env.takeHits())
+		env.takeWaits()
+
+		// 主渠道发送 30 秒心跳（假时钟推进）后流内报 gateway_concurrency_limit
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+			env.mu.Lock()
+			reqCtx := env.lastGinCtx
+			env.mu.Unlock()
+			helper.SetEventStreamHeaders(reqCtx)
+			for i := 0; i < 3; i++ {
+				require.NoError(t, helper.PingData(reqCtx))
+				env.clock.Advance(10 * time.Second)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "event: error\n"+`data: {"type":"error","error":{"type":"gateway_concurrency_limit","message":"Concurrency limit exceeded for user, please retry later"}}`+"\n\n")
+		})
+
+		w := env.sendClaude("sess-hb30-claude", true)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, []string{"primary", "backup"}, env.takeHits(), ">=5s 慢失败不在原渠道重试，直接换备用")
+		assert.Empty(t, env.takeWaits())
+
+		raw := w.Body.String()
+		assert.Contains(t, raw, ": PING\n\n")
+		assert.NotContains(t, raw, "gateway_concurrency_limit")
+		frames := assertValidSSEFrames(t, raw)
+		require.NotEmpty(t, frames)
+		for _, f := range frames {
+			assert.NotEqual(t, "error", f.event)
+		}
+		assert.Equal(t, 1, strings.Count(raw, "event: message_start"), "只能有一次 message_start")
+		assert.Equal(t, 1, strings.Count(raw, "备用渠道完整回复"), "客户端正文不能重复")
+		assert.Equal(t, 1, strings.Count(raw, "event: message_stop"), "只能有一次 message_stop")
+
+		// 粘性仍是主渠道
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { writeClaudeStreamOK(w, "主渠道回复") })
+		wNext := env.sendClaude("sess-hb30-claude", true)
+		require.Equal(t, http.StatusOK, wNext.Code)
+		assert.Equal(t, []string{"primary"}, env.takeHits())
+		assert.Contains(t, wNext.Body.String(), "主渠道回复")
+	})
+}
+
+// 主渠道心跳后很快失败（<5 秒、只写过心跳）：在原渠道重试一次成功，客户端内容不重复。
+func TestCooldownPolicyHeartbeatFastFailureRetriesSameChannelWithoutDuplication(t *testing.T) {
+	t.Run("responses", func(t *testing.T) {
+		env := newCooldownPolicyEnv(t, "policy-hbfast-responses", 2, 5, false)
+		env.enableTworkResponses()
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { writeResponsesStreamOK(w, "主渠道初始回复") })
+
+		require.Equal(t, http.StatusOK, env.sendResponses("sess-hbfast-resp", true).Code)
+		require.Equal(t, []string{"primary"}, env.takeHits())
+		env.takeWaits()
+
+		attempt := 0
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+			attempt++
+			if attempt == 1 {
+				env.mu.Lock()
+				reqCtx := env.lastGinCtx
+				env.mu.Unlock()
+				helper.SetEventStreamHeaders(reqCtx)
+				require.NoError(t, helper.PingData(reqCtx))
+				env.clock.Advance(500 * time.Millisecond)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"gateway_concurrency_limit","message":"Concurrency limit exceeded for user, please retry later"}}}`+"\n\n")
+				return
+			}
+			writeResponsesStreamOK(w, "主渠道原渠道重试成功")
+		})
+
+		w := env.sendResponses("sess-hbfast-resp", true)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, []string{"primary", "primary"}, env.takeHits(), "只写过心跳且 <5s 快速失败应在原渠道重试一次成功")
+		assert.Equal(t, []time.Duration{time.Second}, env.takeWaits())
+
+		raw := w.Body.String()
+		assert.Contains(t, raw, ": PING\n\n")
+		assert.NotContains(t, raw, "gateway_concurrency_limit")
+		frames := assertValidSSEFrames(t, raw)
+		require.NotEmpty(t, frames)
+		for _, f := range frames {
+			assert.NotEqual(t, "error", f.event)
+		}
+		assert.Equal(t, 1, strings.Count(raw, "主渠道原渠道重试成功"), "原渠道重试成功后内容不能重复")
+		assert.Equal(t, 1, strings.Count(raw, `"response.completed"`))
+	})
+
+	t.Run("claude", func(t *testing.T) {
+		env := newCooldownPolicyEnv(t, "policy-hbfast-claude", 2, 5, false)
+		env.enableAnthropicChannels()
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { writeClaudeStreamOK(w, "主渠道初始回复") })
+
+		require.Equal(t, http.StatusOK, env.sendClaude("sess-hbfast-claude", true).Code)
+		require.Equal(t, []string{"primary"}, env.takeHits())
+		env.takeWaits()
+
+		attempt := 0
+		env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+			attempt++
+			if attempt == 1 {
+				env.mu.Lock()
+				reqCtx := env.lastGinCtx
+				env.mu.Unlock()
+				helper.SetEventStreamHeaders(reqCtx)
+				require.NoError(t, helper.PingData(reqCtx))
+				env.clock.Advance(500 * time.Millisecond)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "event: error\n"+`data: {"type":"error","error":{"type":"gateway_concurrency_limit","message":"Concurrency limit exceeded for user, please retry later"}}`+"\n\n")
+				return
+			}
+			writeClaudeStreamOK(w, "主渠道原渠道重试成功")
+		})
+
+		w := env.sendClaude("sess-hbfast-claude", true)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, []string{"primary", "primary"}, env.takeHits(), "只写过心跳且 <5s 快速失败应在原渠道重试一次成功")
+		assert.Equal(t, []time.Duration{time.Second}, env.takeWaits())
+
+		raw := w.Body.String()
+		assert.Contains(t, raw, ": PING\n\n")
+		assert.NotContains(t, raw, "gateway_concurrency_limit")
+		frames := assertValidSSEFrames(t, raw)
+		require.NotEmpty(t, frames)
+		for _, f := range frames {
+			assert.NotEqual(t, "error", f.event)
+		}
+		assert.Equal(t, 1, strings.Count(raw, "event: message_start"))
+		assert.Equal(t, 1, strings.Count(raw, "主渠道原渠道重试成功"), "原渠道重试成功后内容不能重复")
+		assert.Equal(t, 1, strings.Count(raw, "event: message_stop"))
+	})
+}
+
+// 所有渠道都报拥挤：用户收到现有的 upstream_unavailable 终态，渠道不进入冷却、不被禁用。
+func TestCooldownPolicyAllChannelsCongestedReturnsUpstreamUnavailableWithoutCoolingOrDisable(t *testing.T) {
+	t.Run("non_stream_queue_full", func(t *testing.T) {
+		env := newCooldownPolicyEnv(t, "policy-all-congested-chat", 2, 5, true)
+		withAutoDisable(t)
+		congested := func(w http.ResponseWriter, _ *http.Request) {
+			writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "gateway_queue_full", "Too many pending requests, please retry later")
+		}
+		env.setPrimary(congested)
+		env.setBackup(congested)
+
+		for i := 0; i < 2; i++ {
+			if i > 0 {
+				env.clock.Advance(4 * time.Second)
+			}
+			w := env.sendChat(fmt.Sprintf("conv-all-congested-%d", i), false)
+			assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+			assert.Equal(t, "false", w.Header().Get("X-Should-Retry"))
+			assert.Contains(t, w.Body.String(), string(types.ErrorCodeUpstreamUnavailable))
+			assert.Contains(t, w.Body.String(), service.UpstreamUnavailableMessage)
+			assert.NotContains(t, w.Body.String(), "Too many pending requests")
+			assert.Equal(t, []string{"primary", "backup"}, env.takeHits())
+		}
+
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 2*time.Second, 10*time.Millisecond)
+		for _, ch := range env.channels {
+			_, cooling := service.GetChannelSoftCooldown(nil, ch.Id, env.modelName)
+			assert.False(t, cooling, "全渠道拥挤不得冷却渠道 #%d", ch.Id)
+			disabled, err := model.IsChannelModelDisabled(ch.Id, env.modelName)
+			require.NoError(t, err)
+			assert.False(t, disabled, "全渠道拥挤不得禁用渠道 #%d", ch.Id)
+		}
+	})
+
+	t.Run("stream_concurrency_limit_after_heartbeat", func(t *testing.T) {
+		env := newCooldownPolicyEnv(t, "policy-all-congested-stream", 2, 5, true)
+		env.enableTworkResponses()
+		withAutoDisable(t)
+		congestedStream := func(w http.ResponseWriter, _ *http.Request) {
+			env.mu.Lock()
+			reqCtx := env.lastGinCtx
+			env.mu.Unlock()
+			helper.SetEventStreamHeaders(reqCtx)
+			require.NoError(t, helper.PingData(reqCtx))
+			env.clock.Advance(30 * time.Second)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"gateway_concurrency_limit","message":"Concurrency limit exceeded for user, please retry later"}}}`+"\n\n")
+		}
+		env.setPrimary(congestedStream)
+		env.setBackup(congestedStream)
+
+		for i := 0; i < 2; i++ {
+			if i > 0 {
+				env.clock.Advance(4 * time.Second)
+			}
+			w := env.sendResponses(fmt.Sprintf("sess-all-congested-%d", i), true)
+			require.Equal(t, http.StatusOK, w.Code)
+			assert.Equal(t, []string{"primary", "backup"}, env.takeHits())
+			raw := w.Body.String()
+			assert.Contains(t, raw, ": PING\n\n")
+			assert.Contains(t, raw, string(types.ErrorCodeUpstreamUnavailable))
+			assert.Contains(t, raw, service.UpstreamUnavailableMessage)
+			assert.NotContains(t, raw, "Concurrency limit exceeded")
+			frames := assertValidSSEFrames(t, raw)
+			require.Len(t, frames, 1)
+			assert.Equal(t, "error", frames[0].event)
+		}
+
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 2*time.Second, 10*time.Millisecond)
+		for _, ch := range env.channels {
+			_, cooling := service.GetChannelSoftCooldown(nil, ch.Id, env.modelName)
+			assert.False(t, cooling, "全渠道拥挤不得冷却渠道 #%d", ch.Id)
+			disabled, err := model.IsChannelModelDisabled(ch.Id, env.modelName)
+			require.NoError(t, err)
+			assert.False(t, disabled, "全渠道拥挤不得禁用渠道 #%d", ch.Id)
+		}
+	})
 }

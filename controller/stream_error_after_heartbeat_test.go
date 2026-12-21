@@ -230,20 +230,22 @@ func TestStreamErrorAfterHeartbeatClaude413(t *testing.T) {
 }
 
 func TestStreamErrorAfterHeartbeatClaudeSingleChannel503(t *testing.T) {
+	clock := newFakeCooldownClock(t)
 	modelName := uniqueRelaySoftCooldownModelName("claude-hb-single-503")
 	channels := setupRelaySoftCooldownChannels(t, modelName, 1, 3, 5)
 
-	w, hosts := runStreamRelayWithHeartbeat(t, types.RelayFormatClaude, modelName, channels[0], nil, func(c *gin.Context, _ string, _ int) upstreamReply {
+	reply := func(c *gin.Context, _ string, _ int) upstreamReply {
 		require.NoError(t, helper.PingData(c))
 		return upstreamReply{
 			status: http.StatusServiceUnavailable,
 			body:   `{"type":"error","error":{"type":"overloaded_error","message":"secret upstream overloaded"}}`,
 		}
-	})
+	}
+	w, hosts := runStreamRelayWithHeartbeat(t, types.RelayFormatClaude, modelName, channels[0], nil, reply)
 
 	assert.Equal(t, []string{"channel-9700.test"}, hosts)
 	_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
-	assert.True(t, cooling)
+	assert.False(t, cooling, "单次 503 属于第 2 类偶发故障，不立即冷却")
 
 	raw := w.Body.String()
 	assert.Contains(t, raw, ": PING\n\n")
@@ -263,13 +265,21 @@ func TestStreamErrorAfterHeartbeatClaudeSingleChannel503(t *testing.T) {
 	assert.Equal(t, "error", payload.Type)
 	assert.Equal(t, string(types.ErrorCodeUpstreamUnavailable), payload.Error.Type)
 	assert.Contains(t, payload.Error.Message, service.UpstreamUnavailableMessage)
+
+	// 距首次失败 >=3 秒再次 503：确认持续故障并进入冷却。
+	clock.Advance(3 * time.Second)
+	_, hosts2 := runStreamRelayWithHeartbeat(t, types.RelayFormatClaude, modelName, channels[0], nil, reply)
+	assert.Equal(t, []string{"channel-9700.test"}, hosts2)
+	_, cooling = service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
+	assert.True(t, cooling)
 }
 
 func TestStreamErrorAfterHeartbeatClaudeFailover503ToSuccess(t *testing.T) {
+	clock := newFakeCooldownClock(t)
 	modelName := uniqueRelaySoftCooldownModelName("claude-hb-failover-503")
 	channels := setupRelaySoftCooldownChannels(t, modelName, 2, 3, 5)
 
-	w, hosts := runStreamRelayWithHeartbeat(t, types.RelayFormatClaude, modelName, channels[0], nil, func(c *gin.Context, host string, _ int) upstreamReply {
+	reply := func(c *gin.Context, host string, _ int) upstreamReply {
 		require.NoError(t, helper.PingData(c))
 		if host == "channel-9700.test" {
 			return upstreamReply{
@@ -278,11 +288,12 @@ func TestStreamErrorAfterHeartbeatClaudeFailover503ToSuccess(t *testing.T) {
 			}
 		}
 		return upstreamReply{status: http.StatusOK, stream: true, body: claudeOKStream}
-	})
+	}
+	w, hosts := runStreamRelayWithHeartbeat(t, types.RelayFormatClaude, modelName, channels[0], nil, reply)
 
 	assert.Equal(t, []string{"channel-9700.test", "channel-9701.test"}, hosts, "只发过心跳的 503 应换渠道")
 	_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
-	assert.True(t, cooling)
+	assert.False(t, cooling, "单次 503 属于第 2 类偶发故障，不立即冷却")
 
 	raw := w.Body.String()
 	assert.Contains(t, raw, ": PING\n\n")
@@ -293,6 +304,14 @@ func TestStreamErrorAfterHeartbeatClaudeFailover503ToSuccess(t *testing.T) {
 	for _, f := range frames {
 		assert.NotEqual(t, "error", f.event)
 	}
+
+	// 距首次失败 >=3 秒再次 503：确认持续故障并冷却主渠道，请求仍换备用渠道成功。
+	clock.Advance(3 * time.Second)
+	w2, hosts2 := runStreamRelayWithHeartbeat(t, types.RelayFormatClaude, modelName, channels[0], nil, reply)
+	assert.Equal(t, []string{"channel-9700.test", "channel-9701.test"}, hosts2)
+	assert.Contains(t, w2.Body.String(), "备用渠道成功")
+	_, cooling = service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
+	assert.True(t, cooling)
 }
 
 func TestStreamErrorAfterHeartbeatFixedChannelDoesNotFailover(t *testing.T) {
@@ -352,11 +371,12 @@ func TestStreamErrorAfterHeartbeatOpenAIChat400(t *testing.T) {
 }
 
 func TestStreamErrorAfterHeartbeatOpenAIChatFailover503ToSuccess(t *testing.T) {
+	clock := newFakeCooldownClock(t)
 	modelName := uniqueRelaySoftCooldownModelName("openai-chat-hb-failover-503")
 	channels := setupRelaySoftCooldownChannels(t, modelName, 2, 3, 5)
 	useOpenAIChannels(t, channels, false)
 
-	w, hosts := runStreamRelayWithHeartbeat(t, types.RelayFormatOpenAI, modelName, channels[0], nil, func(c *gin.Context, host string, _ int) upstreamReply {
+	reply := func(c *gin.Context, host string, _ int) upstreamReply {
 		require.NoError(t, helper.PingData(c))
 		if host == "channel-9700.test" {
 			return upstreamReply{
@@ -365,11 +385,12 @@ func TestStreamErrorAfterHeartbeatOpenAIChatFailover503ToSuccess(t *testing.T) {
 			}
 		}
 		return upstreamReply{status: http.StatusOK, stream: true, body: chatOKStream}
-	})
+	}
+	w, hosts := runStreamRelayWithHeartbeat(t, types.RelayFormatOpenAI, modelName, channels[0], nil, reply)
 
 	assert.Equal(t, []string{"channel-9700.test", "channel-9701.test"}, hosts, "只发过心跳的 503 应换渠道")
 	_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
-	assert.True(t, cooling)
+	assert.False(t, cooling, "单次 503 属于第 2 类偶发故障，不立即冷却")
 
 	raw := w.Body.String()
 	assert.Contains(t, raw, ": PING\n\n")
@@ -378,6 +399,14 @@ func TestStreamErrorAfterHeartbeatOpenAIChatFailover503ToSuccess(t *testing.T) {
 	assert.NotContains(t, raw, "upstream chat 503")
 	frames := assertValidSSEFrames(t, raw)
 	require.NotEmpty(t, frames)
+
+	// 距首次失败 >=3 秒再次 503：确认持续故障并冷却主渠道，请求仍换备用渠道成功。
+	clock.Advance(3 * time.Second)
+	w2, hosts2 := runStreamRelayWithHeartbeat(t, types.RelayFormatOpenAI, modelName, channels[0], nil, reply)
+	assert.Equal(t, []string{"channel-9700.test", "channel-9701.test"}, hosts2)
+	assert.Contains(t, w2.Body.String(), "备用渠道")
+	_, cooling = service.GetChannelSoftCooldown(nil, channels[0].Id, modelName)
+	assert.True(t, cooling)
 }
 
 func TestStreamErrorAfterHeartbeatOpenAIChatAll503ReturnsFriendlySSE(t *testing.T) {

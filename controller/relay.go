@@ -194,11 +194,6 @@ type relayCooldownDecision struct {
 	allowSameChannelRetry bool
 }
 
-// recordChannelSoftCooldownForRelay 兼容单测入口；生产主循环使用 handleChannelFailureForRelay。
-func recordChannelSoftCooldownForRelay(c *gin.Context, relayFormat types.RelayFormat, relayInfo *relaycommon.RelayInfo, channelID int, modelName string, newAPIError *types.NewAPIError) int {
-	return handleChannelFailureForRelay(c, relayFormat, relayInfo, channelID, modelName, newAPIError, nil).strikes
-}
-
 // handleChannelFailureForRelay 按三类故障规则处理渠道冷却与会话粘性：
 // 1. 拥挤（gateway_concurrency_limit / gateway_queue_full 等）：不冷却渠道、不计连续次数；
 // 2. 偶发（非硬故障/配置错误/真 429/拥挤）：首次仅记时间，>=3 秒持续失败才冷却，期间保留原粘性；
