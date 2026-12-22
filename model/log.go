@@ -183,6 +183,42 @@ func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
 	return logs, err
 }
 
+// RecentSessionConsumeLog 供本地估算补算缓存命中时只读检索的轻量日志行。
+type RecentSessionConsumeLog struct {
+	RequestId    string `gorm:"column:request_id"`
+	PromptTokens int    `gorm:"column:prompt_tokens"`
+	Other        string `gorm:"column:other"`
+}
+
+// FindRecentSessionConsumeLogs 按会话检索最近同令牌、同渠道、同模型的消费日志（按时间倒序）。
+func FindRecentSessionConsumeLogs(ctx context.Context, tokenId int, channelId int, modelName string, session string, minCreatedAt int64, limit int) ([]RecentSessionConsumeLog, error) {
+	if LOG_DB == nil || session == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	order := "created_at desc, id desc"
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		order = clickHouseLogOrder("")
+	}
+	// session 由 common.ParseTworkUsageHeaders 校验为 32 位十六进制，不含 LIKE 通配符。
+	pattern := fmt.Sprintf(`%%"twork_session":"%s"%%`, session)
+	var rows []RecentSessionConsumeLog
+	err := LOG_DB.WithContext(ctx).
+		Model(&Log{}).
+		Select("request_id, prompt_tokens, other").
+		Where("token_id = ? AND type = ? AND model_name = ? AND channel_id = ? AND created_at >= ? AND other LIKE ?",
+			tokenId, LogTypeConsume, modelName, channelId, minCreatedAt, pattern).
+		Order(order).
+		Limit(limit).
+		Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
 func RecordLog(userId int, logType int, content string) {
 	if logType == LogTypeConsume && !common.LogConsumeEnabled {
 		return

@@ -8,6 +8,7 @@ import (
 
 const (
 	usageBillingPathLocal              = "local"
+	usageBillingPathLocalPreviousUsage = "local-previous-usage"
 	usageBillingPathUpstream           = "upstream"
 	usageBillingPathOpenAI             = "billing-usage-openai"
 	usageBillingPathOpenAIEstimated    = "billing-usage-openai-estimated"
@@ -19,6 +20,7 @@ const (
 
 func effectiveBillingUsage(usage *dto.Usage) *dto.Usage {
 	if billingUsage, ok := usageFromBillingUsage(usage); ok {
+		billingUsage.PromptEstimated = usage.PromptEstimated || billingUsage.PromptEstimated
 		return billingUsage
 	}
 	return usage

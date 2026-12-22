@@ -367,9 +367,42 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 	return "openai"
 }
 
+type textQuotaCalculation struct {
+	summary              textQuotaSummary
+	tieredResult         *billingexpr.TieredResult
+	tieredTokens         billingexpr.TokenParams
+	tieredBillingApplied bool
+}
+
+func evaluateTextQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, allowTiered bool) textQuotaCalculation {
+	summary := calculateTextQuotaSummary(ctx, relayInfo, usage)
+	calc := textQuotaCalculation{summary: summary}
+	if !allowTiered {
+		return calc
+	}
+	var tieredUsedVars map[string]bool
+	if snap := relayInfo.TieredBillingSnapshot; snap != nil {
+		tieredUsedVars = billingexpr.UsedVars(snap.ExprString)
+	}
+	calc.tieredTokens = BuildTieredTokenParams(usage, summary.IsClaudeUsageSemantic, tieredUsedVars)
+	tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, calc.tieredTokens)
+	if tieredOk {
+		calc.tieredBillingApplied = true
+		calc.tieredResult = tieredRes
+		calc.summary.Quota = composeTieredTextQuota(relayInfo, calc.summary, tieredQuota, tieredRes)
+		// 分档表达式计费不做续期免读：表达式可能按缓存读取选档，各用量口径也不一，照常扣更稳（生产 Claude 都走比例计费）。
+		calc.summary.CacheReadFree = false
+	}
+	return calc
+}
+
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
 	originUsage := usage
 	billingUsage := effectiveBillingUsage(usage)
+	promptEstimated := (originUsage != nil && originUsage.PromptEstimated) || (billingUsage != nil && billingUsage.PromptEstimated)
+	if promptEstimated {
+		common.SetContextKey(ctx, constant.ContextKeyLocalCountTokens, true)
+	}
 	if usage == nil {
 		extraContent = append(extraContent, "上游无计费信息")
 	}
@@ -378,26 +411,39 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	}
 
 	adminRejectReason := common.GetContextKeyString(ctx, constant.ContextKeyAdminRejectReason)
-	summary := calculateTextQuotaSummary(ctx, relayInfo, billingUsage)
 
-	var tieredResult *billingexpr.TieredResult
-	var tieredTokens billingexpr.TokenParams
-	tieredBillingApplied := false
-	if originUsage != nil {
-		var tieredUsedVars map[string]bool
-		if snap := relayInfo.TieredBillingSnapshot; snap != nil {
-			tieredUsedVars = billingexpr.UsedVars(snap.ExprString)
-		}
-		tieredTokens = BuildTieredTokenParams(billingUsage, summary.IsClaudeUsageSemantic, tieredUsedVars)
-		tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, tieredTokens)
-		if tieredOk {
-			tieredBillingApplied = true
-			tieredResult = tieredRes
-			summary.Quota = composeTieredTextQuota(relayInfo, summary, tieredQuota, tieredRes)
-			// 分档表达式计费不做续期免读：表达式可能按缓存读取选档，各用量口径也不一，照常扣更稳（生产 Claude 都走比例计费）。
-			summary.CacheReadFree = false
+	initialClamp := relayInfo.QuotaClamp
+	calc := evaluateTextQuota(ctx, relayInfo, billingUsage, originUsage != nil)
+	baseClamp := relayInfo.QuotaClamp
+
+	logModel := calc.summary.ModelName
+	if strings.HasPrefix(logModel, "gpt-4-gizmo") {
+		logModel = "gpt-4-gizmo-*"
+	}
+	if strings.HasPrefix(logModel, "gpt-4o-gizmo") {
+		logModel = "gpt-4o-gizmo-*"
+	}
+
+	var adoptedRef *localUsageReference
+	if promptEstimated && billingUsage != nil && !hasUsageCacheTokens(billingUsage) {
+		if inferredUsage, ref := inferEstimatedUsageFromPrevious(ctx, relayInfo, logModel, billingUsage); inferredUsage != nil && ref != nil {
+			relayInfo.QuotaClamp = initialClamp
+			candCalc := evaluateTextQuota(ctx, relayInfo, inferredUsage, originUsage != nil)
+			if candCalc.summary.Quota < calc.summary.Quota {
+				ref.UnreferencedQuota = calc.summary.Quota
+				adoptedRef = ref
+				calc = candCalc
+				billingUsage = inferredUsage
+			} else {
+				relayInfo.QuotaClamp = baseClamp
+			}
 		}
 	}
+
+	summary := calc.summary
+	tieredResult := calc.tieredResult
+	tieredTokens := calc.tieredTokens
+	tieredBillingApplied := calc.tieredBillingApplied
 
 	if summary.WebSearchCallCount > 0 {
 		extraContent = append(extraContent, fmt.Sprintf("Web Search 调用 %d 次，调用花费 %s", summary.WebSearchCallCount, decimal.NewFromFloat(summary.WebSearchPrice).Mul(decimal.NewFromInt(int64(summary.WebSearchCallCount))).Div(decimal.NewFromInt(1000)).Mul(decimal.NewFromFloat(summary.GroupRatio)).Mul(decimal.NewFromFloat(common.QuotaPerUnit)).String()))
@@ -427,13 +473,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		logger.LogError(ctx, "error settling billing: "+err.Error())
 	}
 
-	logModel := summary.ModelName
-	if strings.HasPrefix(logModel, "gpt-4-gizmo") {
-		logModel = "gpt-4-gizmo-*"
-		extraContent = append(extraContent, fmt.Sprintf("模型 %s", summary.ModelName))
-	}
-	if strings.HasPrefix(logModel, "gpt-4o-gizmo") {
-		logModel = "gpt-4o-gizmo-*"
+	if strings.HasPrefix(summary.ModelName, "gpt-4-gizmo") || strings.HasPrefix(summary.ModelName, "gpt-4o-gizmo") {
 		extraContent = append(extraContent, fmt.Sprintf("模型 %s", summary.ModelName))
 	}
 
@@ -452,6 +492,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		other = GenerateTextOtherInfo(ctx, relayInfo, summary.ModelRatio, summary.GroupRatio, summary.CompletionRatio, summary.CacheTokens, summary.CacheRatio, summary.ModelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	}
 	appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
+	if adoptedRef != nil {
+		applyLocalUsageReferenceToLog(other, adoptedRef)
+	}
 	if summary.CacheReadFree && summary.CacheTokens > 0 {
 		// 缓存续期：这次的缓存读取没有收费，账单核对时据此区分。
 		other["twork_cache_read_free"] = true

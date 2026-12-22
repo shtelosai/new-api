@@ -114,6 +114,11 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	if isLocalCountTokens {
 		adminInfo["local_count_tokens"] = isLocalCountTokens
 	}
+	if relayInfo != nil {
+		if estimatedPromptTokens := relayInfo.GetEstimatePromptTokens(); estimatedPromptTokens > 0 {
+			adminInfo["estimated_prompt_tokens"] = estimatedPromptTokens
+		}
+	}
 
 	AppendChannelAffinityAdminInfo(ctx, adminInfo)
 	AppendChannelSoftCooldownAdminInfo(ctx, adminInfo)
