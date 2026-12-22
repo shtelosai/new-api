@@ -416,17 +416,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	calc := evaluateTextQuota(ctx, relayInfo, billingUsage, originUsage != nil)
 	baseClamp := relayInfo.QuotaClamp
 
-	logModel := calc.summary.ModelName
-	if strings.HasPrefix(logModel, "gpt-4-gizmo") {
-		logModel = "gpt-4-gizmo-*"
-	}
-	if strings.HasPrefix(logModel, "gpt-4o-gizmo") {
-		logModel = "gpt-4o-gizmo-*"
-	}
-
 	var adoptedRef *localUsageReference
 	if promptEstimated && !hasUsageCacheTokens(billingUsage) {
-		if inferredUsage, ref := inferEstimatedUsageFromPrevious(ctx, relayInfo, logModel, billingUsage); inferredUsage != nil && ref != nil {
+		if inferredUsage, ref := inferEstimatedUsageFromPrevious(ctx, relayInfo, billingUsage); inferredUsage != nil && ref != nil {
 			relayInfo.QuotaClamp = initialClamp
 			candCalc := evaluateTextQuota(ctx, relayInfo, inferredUsage, originUsage != nil)
 			if !(candCalc.tieredBillingApplied && candCalc.tieredResult == nil) && candCalc.summary.Quota < calc.summary.Quota {
@@ -473,7 +465,13 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		logger.LogError(ctx, "error settling billing: "+err.Error())
 	}
 
-	if strings.HasPrefix(summary.ModelName, "gpt-4-gizmo") || strings.HasPrefix(summary.ModelName, "gpt-4o-gizmo") {
+	logModel := summary.ModelName
+	if strings.HasPrefix(logModel, "gpt-4-gizmo") {
+		logModel = "gpt-4-gizmo-*"
+		extraContent = append(extraContent, fmt.Sprintf("模型 %s", summary.ModelName))
+	}
+	if strings.HasPrefix(logModel, "gpt-4o-gizmo") {
+		logModel = "gpt-4o-gizmo-*"
 		extraContent = append(extraContent, fmt.Sprintf("模型 %s", summary.ModelName))
 	}
 

@@ -81,7 +81,7 @@ func safeAddTokenInt(values ...int) (int, bool) {
 
 // inferEstimatedUsageFromPrevious 在输入为本地估算且无缓存信息时，尝试从同一会话最近一条
 // 真实用量记录推算总输入与缓存命中，并返回修改后的用量副本与参考元信息。
-func inferEstimatedUsageFromPrevious(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, logModel string, billingUsage *dto.Usage) (*dto.Usage, *localUsageReference) {
+func inferEstimatedUsageFromPrevious(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, billingUsage *dto.Usage) (*dto.Usage, *localUsageReference) {
 	if relayInfo == nil || billingUsage == nil {
 		return nil, nil
 	}
@@ -115,7 +115,7 @@ func inferEstimatedUsageFromPrevious(ctx *gin.Context, relayInfo *relaycommon.Re
 	queryCtx, cancel := context.WithTimeout(baseCtx, previousUsageQueryTimeout)
 	defer cancel()
 
-	rows, err := model.FindRecentSessionConsumeLogs(queryCtx, relayInfo.TokenId, relayInfo.ChannelId, logModel, twork.Session, minCreatedAt, maxCreatedAt, previousUsageQueryLimit)
+	rows, err := model.FindRecentSessionConsumeLogs(queryCtx, relayInfo.TokenId, relayInfo.ChannelId, relayInfo.OriginModelName, twork.Session, minCreatedAt, maxCreatedAt, previousUsageQueryLimit)
 	if err != nil {
 		logger.LogWarn(ctx, "查询上一条真实用量失败，保持原本地估算计费: "+err.Error())
 		return nil, nil
