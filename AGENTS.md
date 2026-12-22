@@ -151,7 +151,7 @@ Do NOT directly import or call `encoding/json` in business code. `json.RawMessag
 
 **生产静态模型价格：** `claude-opus-5` 使用与 `claude-opus-4-7` / `claude-opus-4-8` 相同的传统倍率：`ModelRatio=2.5`、`CompletionRatio=5`、`CacheRatio=0.1`、`CreateCacheRatio=1.25`，不启用 `tiered_expr`；渠道挂载与 TWork 展示倍率仍是独立配置步骤。
 
-**本地估算输入参考上一条真实用量：** 仅当 `dto.Usage.PromptEstimated` 为真（上游未报输入 token）且无缓存读/写时，结算才按同令牌、同渠道、同模型、同 `twork_session` / `twork_aux` 在 300 秒内只读查找最近一条非本地估算消费日志（多密钥渠道跳过），按 `prevTotal + (est - prevEst)` 与上一条缓存读取量（只认读不认写、且 `est >= prevEst`）在用量副本上重算，并仅在新额度严格更低时采用（日志记 `usage_billing_path="local-previous-usage"` 及 `local_usage_reference`）。真实用量请求绝不查库，亲和缓存命中率统计保持读取原始用量，且每条文本消费日志需在 `admin_info` 中记录 `estimated_prompt_tokens` 供后续推算。
+**本地估算输入参考上一条真实用量：** 仅当结算实际采用本地估算输入（`usage.PromptEstimated && billingUsage.PromptTokens == usage.PromptTokens`）且无缓存读/写时，日志写 `admin_info.prompt_tokens_estimated=true`，并在 `[StartTime-300s, StartTime]` 内按同令牌、同渠道、同模型、同 `twork_session`/`twork_aux` 只读查找最近一条非 `prompt_tokens_estimated` 消费日志（跳过多密钥与 OpenRouter 渠道）。命中可靠依据时按 `prevTotal + (est - prevEst)` 与上一条缓存读取量（只认读不认写、且 `est >= prevEst`）在用量副本上重算，仅当非分档报错回退（`!(tieredBillingApplied && tieredResult == nil)`）且新额度严格更低时采用（记 `usage_billing_path="local-previous-usage"` 及 `local_usage_reference`）。真实用量请求绝不查库，亲和缓存命中率统计仍读原始用量，且每条文本消费日志在 `admin_info` 记录 `estimated_prompt_tokens` 供后续推算。
 
 **Billing safety invariants:** Quota/billing code MUST never produce a negative charge (a credit) from arithmetic overflow or unvalidated input. Apply defense in depth:
 

@@ -30,14 +30,13 @@ type localUsageReference struct {
 }
 
 type previousConsumeLogOther struct {
-	TworkSession        string `json:"twork_session"`
 	TworkAux            string `json:"twork_aux"`
 	UsageSemantic       string `json:"usage_semantic"`
 	CacheTokens         int    `json:"cache_tokens"`
 	CacheWriteTokens    *int   `json:"cache_write_tokens"`
 	CacheCreationTokens int    `json:"cache_creation_tokens"`
 	AdminInfo           struct {
-		LocalCountTokens      bool `json:"local_count_tokens"`
+		PromptTokensEstimated bool `json:"prompt_tokens_estimated"`
 		EstimatedPromptTokens int  `json:"estimated_prompt_tokens"`
 	} `json:"admin_info"`
 }
@@ -83,7 +82,11 @@ func safeAddTokenInt(values ...int) (int, bool) {
 // inferEstimatedUsageFromPrevious 在输入为本地估算且无缓存信息时，尝试从同一会话最近一条
 // 真实用量记录推算总输入与缓存命中，并返回修改后的用量副本与参考元信息。
 func inferEstimatedUsageFromPrevious(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, logModel string, billingUsage *dto.Usage) (*dto.Usage, *localUsageReference) {
-	if relayInfo == nil || billingUsage == nil || hasUsageCacheTokens(billingUsage) {
+	if relayInfo == nil || billingUsage == nil {
+		return nil, nil
+	}
+	// OpenRouter 的 Claude 用量口径与直连不同，原结算逻辑会再扣除一次缓存，直接不推算。
+	if relayInfo.ChannelMeta != nil && relayInfo.ChannelType == constant.ChannelTypeOpenRouter {
 		return nil, nil
 	}
 	if common.GetContextKeyBool(ctx, constant.ContextKeyChannelIsMultiKey) {
@@ -98,11 +101,11 @@ func inferEstimatedUsageFromPrevious(ctx *gin.Context, relayInfo *relaycommon.Re
 		return nil, nil
 	}
 
-	startUnix := relayInfo.StartTime.Unix()
+	maxCreatedAt := relayInfo.StartTime.Unix()
 	if relayInfo.StartTime.IsZero() {
-		startUnix = time.Now().Unix()
+		maxCreatedAt = time.Now().Unix()
 	}
-	minCreatedAt := startUnix - previousUsageLookbackSeconds
+	minCreatedAt := maxCreatedAt - previousUsageLookbackSeconds
 
 	// 客户端可能已断开导致请求 ctx 取消，查询日志需脱离取消并施加独立超时。
 	baseCtx := context.Background()
@@ -112,13 +115,13 @@ func inferEstimatedUsageFromPrevious(ctx *gin.Context, relayInfo *relaycommon.Re
 	queryCtx, cancel := context.WithTimeout(baseCtx, previousUsageQueryTimeout)
 	defer cancel()
 
-	rows, err := model.FindRecentSessionConsumeLogs(queryCtx, relayInfo.TokenId, relayInfo.ChannelId, logModel, twork.Session, minCreatedAt, previousUsageQueryLimit)
+	rows, err := model.FindRecentSessionConsumeLogs(queryCtx, relayInfo.TokenId, relayInfo.ChannelId, logModel, twork.Session, minCreatedAt, maxCreatedAt, previousUsageQueryLimit)
 	if err != nil {
 		logger.LogWarn(ctx, "查询上一条真实用量失败，保持原本地估算计费: "+err.Error())
 		return nil, nil
 	}
 
-	// 从新到旧找到第一条“真实用量”（非本地估算且 aux 与本次一致）；
+	// 从新到旧找到第一条输入为真实用量的记录（非 prompt_tokens_estimated 且 aux 与本次一致）；
 	// 只看这一条，若其不满足推算条件则立即放弃，不再继续往前找。
 	var prevRow *model.RecentSessionConsumeLog
 	var prevOther previousConsumeLogOther
@@ -127,10 +130,7 @@ func inferEstimatedUsageFromPrevious(ctx *gin.Context, relayInfo *relaycommon.Re
 		if err := common.UnmarshalJsonStr(rows[i].Other, &parsed); err != nil {
 			continue
 		}
-		if parsed.TworkSession != twork.Session {
-			continue
-		}
-		if parsed.AdminInfo.LocalCountTokens || parsed.TworkAux != twork.Aux {
+		if parsed.AdminInfo.PromptTokensEstimated || parsed.TworkAux != twork.Aux {
 			continue
 		}
 		prevRow = &rows[i]

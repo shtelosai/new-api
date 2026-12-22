@@ -191,12 +191,9 @@ type RecentSessionConsumeLog struct {
 }
 
 // FindRecentSessionConsumeLogs 按会话检索最近同令牌、同渠道、同模型的消费日志（按时间倒序）。
-func FindRecentSessionConsumeLogs(ctx context.Context, tokenId int, channelId int, modelName string, session string, minCreatedAt int64, limit int) ([]RecentSessionConsumeLog, error) {
+func FindRecentSessionConsumeLogs(ctx context.Context, tokenId int, channelId int, modelName string, session string, minCreatedAt int64, maxCreatedAt int64, limit int) ([]RecentSessionConsumeLog, error) {
 	if LOG_DB == nil || session == "" {
 		return nil, nil
-	}
-	if limit <= 0 {
-		limit = 20
 	}
 	order := "created_at desc, id desc"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
@@ -208,8 +205,8 @@ func FindRecentSessionConsumeLogs(ctx context.Context, tokenId int, channelId in
 	err := LOG_DB.WithContext(ctx).
 		Model(&Log{}).
 		Select("request_id, prompt_tokens, other").
-		Where("token_id = ? AND type = ? AND model_name = ? AND channel_id = ? AND created_at >= ? AND other LIKE ?",
-			tokenId, LogTypeConsume, modelName, channelId, minCreatedAt, pattern).
+		Where("token_id = ? AND type = ? AND model_name = ? AND channel_id = ? AND created_at >= ? AND created_at <= ? AND other LIKE ?",
+			tokenId, LogTypeConsume, modelName, channelId, minCreatedAt, maxCreatedAt, pattern).
 		Order(order).
 		Limit(limit).
 		Find(&rows).Error

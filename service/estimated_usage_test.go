@@ -258,6 +258,7 @@ func TestPostTextConsumeQuota_FallbackKeepsOriginalAlgorithm(t *testing.T) {
 			seedLogs: func(id int) []model.Log {
 				return []model.Log{makePrevLog(id, func(_ *model.Log, _ map[string]any, a map[string]any) {
 					a["local_count_tokens"] = true
+					a["prompt_tokens_estimated"] = true
 				})}
 			},
 			wantQuota:     origQuota,
@@ -432,6 +433,7 @@ func TestPostTextConsumeQuota_FallbackKeepsOriginalAlgorithm(t *testing.T) {
 			adminInfo, ok := other["admin_info"].(map[string]any)
 			require.True(t, ok)
 			assert.Equal(t, true, adminInfo["local_count_tokens"])
+			assert.Equal(t, true, adminInfo["prompt_tokens_estimated"])
 			assert.Equal(t, tc.wantBillingBy, adminInfo["usage_billing_path"])
 			assert.Equal(t, float64(tc.est), adminInfo["estimated_prompt_tokens"])
 			assert.NotContains(t, adminInfo, "local_usage_reference")
@@ -502,6 +504,7 @@ func TestPostTextConsumeQuota_RealUsageDoesNotQueryLogDB(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, usageBillingPathUpstream, adminInfo["usage_billing_path"])
 	assert.Equal(t, float64(10000), adminInfo["estimated_prompt_tokens"])
+	assert.NotContains(t, adminInfo, "prompt_tokens_estimated")
 	assert.NotContains(t, adminInfo, "local_usage_reference")
 }
 
@@ -817,7 +820,7 @@ func TestPostTextConsumeQuota_SkipsAuxAndLocalLogsAndGuardsAffinityAndOverflow(t
 			CreatedAt: now.Unix() - 30, RequestId: "req-local-newer", PromptTokens: 303500, CompletionTokens: 1,
 			Other: common.MapToJsonStr(map[string]any{
 				"twork_session": testEstSession, "cache_tokens": 0,
-				"admin_info": map[string]any{"local_count_tokens": true, "estimated_prompt_tokens": 303500},
+				"admin_info": map[string]any{"local_count_tokens": true, "prompt_tokens_estimated": true, "estimated_prompt_tokens": 303500},
 			}),
 		}).Error)
 		require.NoError(t, logDB.Create(&model.Log{
@@ -915,5 +918,321 @@ func TestPostTextConsumeQuota_SkipsAuxAndLocalLogsAndGuardsAffinityAndOverflow(t
 		require.NoError(t, logDB.Where("request_id = ?", "req-overflow-curr").First(&gotLog).Error)
 		// (1000 + 3.5) * 4 = 4014，防溢出回退原算法，不能出现负额度。
 		assert.Equal(t, 4014, gotLog.Quota)
+	})
+}
+
+// TestPostTextConsumeQuota_ReviewFixes 覆盖评审意见 1~5 的回归场景。
+func TestPostTextConsumeQuota_ReviewFixes(t *testing.T) {
+	now := time.Now()
+	price := types.PriceData{
+		ModelRatio:      4,
+		CacheRatio:      0.25,
+		CompletionRatio: 3.5,
+		GroupRatioInfo:  types.GroupRatioInfo{GroupRatio: 1},
+	}
+
+	seedAccount := func(t *testing.T, id int, channelType int) {
+		t.Helper()
+		require.NoError(t, model.DB.Create(&model.User{
+			Id: id, Username: fmt.Sprintf("est_rev_%d", id), AffCode: fmt.Sprintf("est_rev_%d", id), Status: common.UserStatusEnabled, Quota: 10000000,
+		}).Error)
+		require.NoError(t, model.DB.Create(&model.Token{
+			Id: id, UserId: id, Key: fmt.Sprintf("est_rev_%d", id), Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10000000,
+		}).Error)
+		require.NoError(t, model.DB.Create(&model.Channel{
+			Id: id, Name: fmt.Sprintf("est_rev_%d", id), Type: channelType, Key: "test-key",
+		}).Error)
+		t.Cleanup(func() {
+			model.DB.Delete(&model.User{}, id)
+			model.DB.Delete(&model.Token{}, id)
+			model.DB.Delete(&model.Channel{}, id)
+		})
+	}
+
+	t.Run("并发记录在本次开始之后落库不引用", func(t *testing.T) {
+		logDB := setupIsolatedLogDB(t)
+		const id = 970601
+		seedAccount(t, id, constant.ChannelTypeOpenAI)
+
+		// 另一条并发请求在本次 StartTime 之后（+5秒）才落库。
+		require.NoError(t, logDB.Create(&model.Log{
+			UserId: id, TokenId: id, ChannelId: id, ModelName: "gpt-5.2", Type: model.LogTypeConsume,
+			CreatedAt: now.Unix() + 5, RequestId: "req-after-start", PromptTokens: 328600, CompletionTokens: 100,
+			Other: common.MapToJsonStr(map[string]any{
+				"twork_session": testEstSession, "cache_tokens": 328384,
+				"admin_info": map[string]any{"estimated_prompt_tokens": 303000},
+			}),
+		}).Error)
+
+		ctx := makeEstimatedBillingContext("req-rev-1a", common.TworkUsage{Session: testEstSession}, true, false)
+		info := makeEstimatedRelayInfo(id, "gpt-5.2", now, 304028, price)
+		usage := &dto.Usage{PromptTokens: 304028, CompletionTokens: 1, TotalTokens: 304029, PromptEstimated: true}
+
+		PostTextConsumeQuota(ctx, info, usage, nil)
+
+		var gotLog model.Log
+		require.NoError(t, logDB.Where("request_id = ?", "req-rev-1a").First(&gotLog).Error)
+		assert.Equal(t, 1216126, gotLog.Quota, "不能引用晚于本次 StartTime 落库的并发记录")
+	})
+
+	t.Run("开始后有并发记录但开始前有合格记录时引用开始前那条", func(t *testing.T) {
+		logDB := setupIsolatedLogDB(t)
+		const id = 970602
+		seedAccount(t, id, constant.ChannelTypeOpenAI)
+
+		// 开始前的合格记录。
+		require.NoError(t, logDB.Create(&model.Log{
+			UserId: id, TokenId: id, ChannelId: id, ModelName: "gpt-5.2", Type: model.LogTypeConsume,
+			CreatedAt: now.Unix() - 20, RequestId: "req-before-start", PromptTokens: 328600, CompletionTokens: 100,
+			Other: common.MapToJsonStr(map[string]any{
+				"twork_session": testEstSession, "cache_tokens": 328384,
+				"admin_info": map[string]any{"estimated_prompt_tokens": 303000},
+			}),
+		}).Error)
+		// 开始后的并发记录（即便命中为 0 或数据不同，也应被上界过滤掉）。
+		require.NoError(t, logDB.Create(&model.Log{
+			UserId: id, TokenId: id, ChannelId: id, ModelName: "gpt-5.2", Type: model.LogTypeConsume,
+			CreatedAt: now.Unix() + 5, RequestId: "req-after-start", PromptTokens: 350000, CompletionTokens: 100,
+			Other: common.MapToJsonStr(map[string]any{
+				"twork_session": testEstSession, "cache_tokens": 0,
+				"admin_info": map[string]any{"estimated_prompt_tokens": 303000},
+			}),
+		}).Error)
+
+		ctx := makeEstimatedBillingContext("req-rev-1b", common.TworkUsage{Session: testEstSession}, true, false)
+		info := makeEstimatedRelayInfo(id, "gpt-5.2", now, 304028, price)
+		usage := &dto.Usage{PromptTokens: 304028, CompletionTokens: 1, TotalTokens: 304029, PromptEstimated: true}
+
+		PostTextConsumeQuota(ctx, info, usage, nil)
+
+		var gotLog model.Log
+		require.NoError(t, logDB.Where("request_id = ?", "req-rev-1b").First(&gotLog).Error)
+		assert.Equal(t, 333374, gotLog.Quota)
+		var other map[string]any
+		require.NoError(t, common.Unmarshal([]byte(gotLog.Other), &other))
+		adminInfo := other["admin_info"].(map[string]any)
+		ref, ok := adminInfo["local_usage_reference"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "req-before-start", ref["request_id"])
+	})
+
+	t.Run("外层估算但嵌套BillingUsage为真实输入时费用不变且不查库", func(t *testing.T) {
+		logDB := setupIsolatedLogDB(t)
+		const id = 970603
+		seedAccount(t, id, constant.ChannelTypeOpenAI)
+
+		require.NoError(t, logDB.Create(&model.Log{
+			UserId: id, TokenId: id, ChannelId: id, ModelName: "gpt-5.2", Type: model.LogTypeConsume,
+			CreatedAt: now.Unix() - 20, RequestId: "req-prev-nested", PromptTokens: 10000, CompletionTokens: 50,
+			Other: common.MapToJsonStr(map[string]any{
+				"twork_session": testEstSession, "cache_tokens": 9000,
+				"admin_info": map[string]any{"estimated_prompt_tokens": 9500},
+			}),
+		}).Error)
+
+		selectCount := 0
+		require.NoError(t, logDB.Callback().Query().Before("gorm:query").Register("test:count_nested_real", func(_ *gorm.DB) {
+			selectCount++
+		}))
+
+		ctx := makeEstimatedBillingContext("req-rev-2", common.TworkUsage{Session: testEstSession}, true, false)
+		info := makeEstimatedRelayInfo(id, "gpt-5.2", now, 12000, price)
+		usage := &dto.Usage{
+			PromptTokens:     12000,
+			CompletionTokens: 1,
+			TotalTokens:      12001,
+			PromptEstimated:  true,
+			BillingUsage: dto.NewOpenAIChatBillingUsage(&dto.Usage{
+				PromptTokens:     10000,
+				CompletionTokens: 1,
+				TotalTokens:      10001,
+			}),
+		}
+
+		PostTextConsumeQuota(ctx, info, usage, nil)
+
+		assert.Equal(t, 0, selectCount, "结算实际使用嵌套 BillingUsage 真实输入时不得查库")
+
+		var gotLog model.Log
+		require.NoError(t, logDB.Where("request_id = ?", "req-rev-2").First(&gotLog).Error)
+		// (10000 + 1*3.5) * 4 = 40014
+		assert.Equal(t, 40014, gotLog.Quota)
+		assert.Equal(t, 10000, gotLog.PromptTokens)
+
+		var other map[string]any
+		require.NoError(t, common.Unmarshal([]byte(gotLog.Other), &other))
+		assert.Equal(t, float64(0), other["cache_tokens"])
+		adminInfo := other["admin_info"].(map[string]any)
+		assert.NotContains(t, adminInfo, "prompt_tokens_estimated")
+		assert.NotContains(t, adminInfo, "local_usage_reference")
+	})
+
+	t.Run("OpenRouter渠道直接不推算且不查库", func(t *testing.T) {
+		logDB := setupIsolatedLogDB(t)
+		const id = 970604
+		seedAccount(t, id, constant.ChannelTypeOpenRouter)
+
+		require.NoError(t, logDB.Create(&model.Log{
+			UserId: id, TokenId: id, ChannelId: id, ModelName: "anthropic/claude-sonnet-4-5", Type: model.LogTypeConsume,
+			CreatedAt: now.Unix() - 20, RequestId: "req-prev-or", PromptTokens: 1000, CompletionTokens: 50,
+			Other: common.MapToJsonStr(map[string]any{
+				"twork_session":  testEstSession,
+				"usage_semantic": "anthropic",
+				"cache_tokens":   80000,
+				"admin_info":     map[string]any{"estimated_prompt_tokens": 80000},
+			}),
+		}).Error)
+
+		selectCount := 0
+		require.NoError(t, logDB.Callback().Query().Before("gorm:query").Register("test:count_openrouter", func(_ *gorm.DB) {
+			selectCount++
+		}))
+
+		ctx := makeEstimatedBillingContext("req-rev-3", common.TworkUsage{Session: testEstSession}, true, false)
+		info := makeEstimatedRelayInfo(id, "anthropic/claude-sonnet-4-5", now, 81000, types.PriceData{
+			ModelRatio:      1,
+			CacheRatio:      0.1,
+			CompletionRatio: 5,
+			GroupRatioInfo:  types.GroupRatioInfo{GroupRatio: 1},
+		})
+		info.ChannelType = constant.ChannelTypeOpenRouter
+		info.FinalRequestRelayFormat = types.RelayFormatClaude
+		usage := &dto.Usage{
+			PromptTokens:     81000,
+			CompletionTokens: 1,
+			TotalTokens:      81001,
+			UsageSemantic:    "anthropic",
+			PromptEstimated:  true,
+		}
+
+		PostTextConsumeQuota(ctx, info, usage, nil)
+
+		assert.Equal(t, 0, selectCount, "OpenRouter 渠道不应查库推算")
+
+		var gotLog model.Log
+		require.NoError(t, logDB.Where("request_id = ?", "req-rev-3").First(&gotLog).Error)
+		// 原价 = 81000 + 1*5 = 81005
+		assert.Equal(t, 81005, gotLog.Quota)
+		assert.Equal(t, 81000, gotLog.PromptTokens)
+
+		var other map[string]any
+		require.NoError(t, common.Unmarshal([]byte(gotLog.Other), &other))
+		adminInfo := other["admin_info"].(map[string]any)
+		assert.Equal(t, usageBillingPathLocal, adminInfo["usage_billing_path"])
+		assert.Equal(t, true, adminInfo["prompt_tokens_estimated"])
+		assert.NotContains(t, adminInfo, "local_usage_reference")
+	})
+
+	t.Run("分档表达式对候选报错回退预扣时不得采用", func(t *testing.T) {
+		logDB := setupIsolatedLogDB(t)
+		const id = 970605
+		seedAccount(t, id, constant.ChannelTypeOpenAI)
+
+		require.NoError(t, logDB.Create(&model.Log{
+			UserId: id, TokenId: id, ChannelId: id, ModelName: "tiered-err-model", Type: model.LogTypeConsume,
+			CreatedAt: now.Unix() - 20, RequestId: "req-prev-tier-err", PromptTokens: 100000, CompletionTokens: 50,
+			Other: common.MapToJsonStr(map[string]any{
+				"twork_session": testEstSession, "cache_tokens": 80000,
+				"admin_info": map[string]any{"estimated_prompt_tokens": 95000},
+			}),
+		}).Error)
+
+		// cr==0（原估算用量）正常算价；cr>0（推算候选用量）触发运行时下标越界错误，TryTieredSettle 回退预扣额度 10 且 result==nil。
+		const failingCandidateExpr = `cr == 0 ? tier("standard", p * 8 + c * 40) : tier("cached", [1.0][int(cr)])`
+
+		ctx := makeEstimatedBillingContext("req-rev-4", common.TworkUsage{Session: testEstSession}, true, false)
+		info := makeEstimatedRelayInfo(id, "tiered-err-model", now, 97000, price)
+		info.TieredBillingSnapshot = makeSnapshot(failingCandidateExpr, 1, 10, 10)
+		usage := &dto.Usage{PromptTokens: 97000, CompletionTokens: 10, TotalTokens: 97010, PromptEstimated: true}
+
+		PostTextConsumeQuota(ctx, info, usage, nil)
+
+		var gotLog model.Log
+		require.NoError(t, logDB.Where("request_id = ?", "req-rev-4").First(&gotLog).Error)
+		// 原用量：(97000*8 + 10*40) / 1e6 * 500000 = 388200；绝不能采用报错回退的预扣额度 10。
+		assert.Equal(t, 388200, gotLog.Quota)
+
+		var other map[string]any
+		require.NoError(t, common.Unmarshal([]byte(gotLog.Other), &other))
+		assert.Equal(t, float64(0), other["cache_tokens"])
+		adminInfo := other["admin_info"].(map[string]any)
+		assert.Equal(t, usageBillingPathLocal, adminInfo["usage_billing_path"])
+		assert.NotContains(t, adminInfo, "local_usage_reference")
+	})
+
+	t.Run("上一条仅输出估算local_count_tokens为true但无prompt_tokens_estimated时可作依据", func(t *testing.T) {
+		logDB := setupIsolatedLogDB(t)
+		const id = 970606
+		seedAccount(t, id, constant.ChannelTypeOpenAI)
+
+		// 输入真实、仅输出估算（如 Gemini/Claude 收到真实输入后中途断开）：local_count_tokens=true，但没有 prompt_tokens_estimated。
+		require.NoError(t, logDB.Create(&model.Log{
+			UserId: id, TokenId: id, ChannelId: id, ModelName: "gpt-5.2", Type: model.LogTypeConsume,
+			CreatedAt: now.Unix() - 20, RequestId: "req-prev-output-only-est", PromptTokens: 328600, CompletionTokens: 1,
+			Other: common.MapToJsonStr(map[string]any{
+				"twork_session": testEstSession, "cache_tokens": 328384,
+				"admin_info": map[string]any{
+					"local_count_tokens":      true,
+					"estimated_prompt_tokens": 303000,
+				},
+			}),
+		}).Error)
+
+		ctx := makeEstimatedBillingContext("req-rev-5a", common.TworkUsage{Session: testEstSession}, true, false)
+		info := makeEstimatedRelayInfo(id, "gpt-5.2", now, 304028, price)
+		usage := &dto.Usage{PromptTokens: 304028, CompletionTokens: 1, TotalTokens: 304029, PromptEstimated: true}
+
+		PostTextConsumeQuota(ctx, info, usage, nil)
+
+		var gotLog model.Log
+		require.NoError(t, logDB.Where("request_id = ?", "req-rev-5a").First(&gotLog).Error)
+		assert.Equal(t, 333374, gotLog.Quota)
+
+		var other map[string]any
+		require.NoError(t, common.Unmarshal([]byte(gotLog.Other), &other))
+		adminInfo := other["admin_info"].(map[string]any)
+		assert.Equal(t, true, adminInfo["prompt_tokens_estimated"])
+		assert.Equal(t, usageBillingPathLocalPreviousUsage, adminInfo["usage_billing_path"])
+		ref, ok := adminInfo["local_usage_reference"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "req-prev-output-only-est", ref["request_id"])
+	})
+
+	t.Run("上一条仅输出估算且命中为0时不得越过它去用更旧记录", func(t *testing.T) {
+		logDB := setupIsolatedLogDB(t)
+		const id = 970607
+		seedAccount(t, id, constant.ChannelTypeOpenAI)
+
+		// 更旧的一条有高命中。
+		require.NoError(t, logDB.Create(&model.Log{
+			UserId: id, TokenId: id, ChannelId: id, ModelName: "gpt-5.2", Type: model.LogTypeConsume,
+			CreatedAt: now.Unix() - 60, RequestId: "req-older-warm", PromptTokens: 328600, CompletionTokens: 100,
+			Other: common.MapToJsonStr(map[string]any{
+				"twork_session": testEstSession, "cache_tokens": 328384,
+				"admin_info": map[string]any{"estimated_prompt_tokens": 303000},
+			}),
+		}).Error)
+		// 更新的一条是输入真实、仅输出估算（local_count_tokens=true，无 prompt_tokens_estimated），但缓存命中为 0。
+		require.NoError(t, logDB.Create(&model.Log{
+			UserId: id, TokenId: id, ChannelId: id, ModelName: "gpt-5.2", Type: model.LogTypeConsume,
+			CreatedAt: now.Unix() - 20, RequestId: "req-newer-real-prompt-cold", PromptTokens: 328600, CompletionTokens: 1,
+			Other: common.MapToJsonStr(map[string]any{
+				"twork_session": testEstSession, "cache_tokens": 0,
+				"admin_info": map[string]any{
+					"local_count_tokens":      true,
+					"estimated_prompt_tokens": 303000,
+				},
+			}),
+		}).Error)
+
+		ctx := makeEstimatedBillingContext("req-rev-5b", common.TworkUsage{Session: testEstSession}, true, false)
+		info := makeEstimatedRelayInfo(id, "gpt-5.2", now, 304028, price)
+		usage := &dto.Usage{PromptTokens: 304028, CompletionTokens: 1, TotalTokens: 304029, PromptEstimated: true}
+
+		PostTextConsumeQuota(ctx, info, usage, nil)
+
+		var gotLog model.Log
+		require.NoError(t, logDB.Where("request_id = ?", "req-rev-5b").First(&gotLog).Error)
+		assert.Equal(t, 1216126, gotLog.Quota, "最新真实输入记录命中为 0，不得越过它引用更旧记录")
 	})
 }

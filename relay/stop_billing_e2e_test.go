@@ -348,6 +348,7 @@ func TestStopBillingE2E(t *testing.T) {
 			assert.Equal(t, tc.wantCompletion, gotLog.CompletionTokens)
 			assert.Equal(t, float64(tc.wantCacheTokens), other["cache_tokens"])
 			assert.Equal(t, true, adminInfo["local_count_tokens"])
+			assert.Equal(t, true, adminInfo["prompt_tokens_estimated"])
 			assert.Equal(t, "local-previous-usage", adminInfo["usage_billing_path"])
 			assert.Equal(t, float64(tc.estPromptTokens), adminInfo["estimated_prompt_tokens"])
 
@@ -478,5 +479,129 @@ func TestStopBillingE2E_GeminiRealPromptEstimatedCompletion(t *testing.T) {
 	adminInfo, ok := other["admin_info"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, "local", adminInfo["usage_billing_path"])
+	assert.NotContains(t, adminInfo, "prompt_tokens_estimated")
 	assert.NotContains(t, adminInfo, "local_usage_reference")
+}
+
+// TestStopBillingE2E_GeminiNoMetadataInfersPreviousUsage 验证 Gemini 流完全未返回 usageMetadata
+// （经 attachEstimatedGeminiBillingUsage 构造估算 BillingUsage）时，依然能引用上一条真实缓存命中推算。
+func TestStopBillingE2E_GeminiNoMetadataInfersPreviousUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const session = "fedcba9876543210fedcba9876543210"
+	const id = 105
+	const modelName = "gemini-2.5-pro"
+
+	db := setupStopBillingTestDB(t)
+	now := time.Now()
+
+	require.NoError(t, db.Create(&model.User{
+		Id: id, Username: "gemini-nometadata", AffCode: "gemini-nm", Status: common.UserStatusEnabled, Quota: 10000000,
+	}).Error)
+	require.NoError(t, db.Create(&model.Token{
+		Id: id, UserId: id, Key: "gemini-nm-key", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10000000,
+	}).Error)
+	require.NoError(t, db.Create(&model.Channel{
+		Id: id, Name: "gemini-nm-ch", Type: constant.ChannelTypeGemini, Key: "test-key",
+	}).Error)
+
+	require.NoError(t, db.Create(&model.Log{
+		UserId:           id,
+		TokenId:          id,
+		ChannelId:        id,
+		ModelName:        modelName,
+		Type:             model.LogTypeConsume,
+		CreatedAt:        now.Unix() - 20,
+		RequestId:        "req-prev-gemini-nm",
+		PromptTokens:     50000,
+		CompletionTokens: 100,
+		Other: common.MapToJsonStr(map[string]any{
+			"twork_session": session,
+			"cache_tokens":  45000,
+			"admin_info": map[string]any{
+				"estimated_prompt_tokens": 48000,
+			},
+		}),
+	}).Error)
+
+	wroteCh := make(chan struct{})
+	writer := &signalResponseWriter{
+		ResponseRecorder: httptest.NewRecorder(),
+		ch:               wroteCh,
+	}
+	ctx, _ := gin.CreateTestContext(writer)
+	reqCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(reqCtx)
+	ctx.Set(common.TworkUsageContextKey, common.TworkUsage{Session: session})
+	ctx.Set(common.RequestIdKey, "req-curr-gemini-nm")
+
+	info := &relaycommon.RelayInfo{
+		UserId:                  id,
+		TokenId:                 id,
+		OriginModelName:         modelName,
+		RelayMode:               relayconstant.RelayModeChatCompletions,
+		RelayFormat:             types.RelayFormatOpenAI,
+		FinalRequestRelayFormat: types.RelayFormatGemini,
+		IsStream:                true,
+		DisablePing:             true,
+		StartTime:               now,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelId:         id,
+			ChannelType:       constant.ChannelTypeGemini,
+			UpstreamModelName: modelName,
+		},
+		PriceData: types.PriceData{
+			ModelRatio:      2,
+			CacheRatio:      0.1,
+			CompletionRatio: 5,
+			GroupRatioInfo:  types.GroupRatioInfo{GroupRatio: 1},
+		},
+	}
+	info.SetEstimatePromptTokens(49000)
+
+	// 上游完全未返回 usageMetadata，发出一字后客户端断开。
+	chunk := `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"好"}]}}]}` + "\n\n"
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pw.Close() })
+	go func() {
+		_, _ = pw.Write([]byte(chunk))
+		<-wroteCh
+		cancel()
+	}()
+
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       pr,
+	}
+
+	usage, apiErr := gemini.GeminiChatStreamHandler(ctx, info, resp)
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.True(t, usage.PromptEstimated)
+	require.NotNil(t, usage.BillingUsage)
+
+	service.PostTextConsumeQuota(ctx, info, usage, nil)
+
+	var gotLog model.Log
+	require.NoError(t, db.Where("request_id = ?", "req-curr-gemini-nm").First(&gotLog).Error)
+
+	// total = 50000 + (49000 - 48000) = 51000, cached = 45000, uncached = 6000
+	// quota = (6000 + 45000*0.1 + 1*5) * 2 = 10505 * 2 = 21010
+	// 原价 = (49000 + 5) * 2 = 98010
+	assert.Equal(t, 21010, gotLog.Quota)
+	assert.Equal(t, 51000, gotLog.PromptTokens)
+	assert.Equal(t, 1, gotLog.CompletionTokens)
+
+	var other map[string]any
+	require.NoError(t, common.Unmarshal([]byte(gotLog.Other), &other))
+	assert.Equal(t, float64(45000), other["cache_tokens"])
+	adminInfo, ok := other["admin_info"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, true, adminInfo["prompt_tokens_estimated"])
+	assert.Equal(t, "local-previous-usage", adminInfo["usage_billing_path"])
+	ref, ok := adminInfo["local_usage_reference"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "req-prev-gemini-nm", ref["request_id"])
+	assert.Equal(t, float64(98010), ref["unreferenced_quota"])
 }

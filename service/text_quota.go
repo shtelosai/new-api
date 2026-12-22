@@ -399,7 +399,7 @@ func evaluateTextQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
 	originUsage := usage
 	billingUsage := effectiveBillingUsage(usage)
-	promptEstimated := (originUsage != nil && originUsage.PromptEstimated) || (billingUsage != nil && billingUsage.PromptEstimated)
+	promptEstimated := usage != nil && usage.PromptEstimated && billingUsage.PromptTokens == usage.PromptTokens
 	if promptEstimated {
 		common.SetContextKey(ctx, constant.ContextKeyLocalCountTokens, true)
 	}
@@ -425,11 +425,11 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	}
 
 	var adoptedRef *localUsageReference
-	if promptEstimated && billingUsage != nil && !hasUsageCacheTokens(billingUsage) {
+	if promptEstimated && !hasUsageCacheTokens(billingUsage) {
 		if inferredUsage, ref := inferEstimatedUsageFromPrevious(ctx, relayInfo, logModel, billingUsage); inferredUsage != nil && ref != nil {
 			relayInfo.QuotaClamp = initialClamp
 			candCalc := evaluateTextQuota(ctx, relayInfo, inferredUsage, originUsage != nil)
-			if candCalc.summary.Quota < calc.summary.Quota {
+			if !(candCalc.tieredBillingApplied && candCalc.tieredResult == nil) && candCalc.summary.Quota < calc.summary.Quota {
 				ref.UnreferencedQuota = calc.summary.Quota
 				adoptedRef = ref
 				calc = candCalc
@@ -492,6 +492,11 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		other = GenerateTextOtherInfo(ctx, relayInfo, summary.ModelRatio, summary.GroupRatio, summary.CompletionRatio, summary.CacheTokens, summary.CacheRatio, summary.ModelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	}
 	appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
+	if promptEstimated {
+		if adminInfo, ok := other["admin_info"].(map[string]interface{}); ok && adminInfo != nil {
+			adminInfo["prompt_tokens_estimated"] = true
+		}
+	}
 	if adoptedRef != nil {
 		applyLocalUsageReferenceToLog(other, adoptedRef)
 	}
