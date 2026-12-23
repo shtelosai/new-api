@@ -129,8 +129,16 @@ func getRandomSatisfiedChannelSkippingSoftCooldown(param *RetryParam, group stri
 	var earliestExpiresAt time.Time
 	var earliestChannel *model.Channel
 	var earliestEntry ChannelSoftCooldownEntry
+	avoidedChannelID := 0
+	avoidReleased := false
 	for {
 		channel, err := param.selectChannel(group, retry, localExcludedChannelIds)
+		if err == nil && channel == nil && avoidedChannelID > 0 && !avoidReleased {
+			// 其他渠道不可用或仅此一个渠道：先放开避让，让原渠道走正常冷却检查，绝不因避让返回 503。
+			delete(localExcludedChannelIds, avoidedChannelID)
+			avoidReleased = true
+			continue
+		}
 		if err == nil && channel == nil && earliestChannel != nil && claimCoolingFallback(param.Ctx, fmt.Sprintf("%d:%s", earliestChannel.Id, param.ModelName), earliestEntry) {
 			// 候选全在冷却：先放行最早到期的那个试一次，还失败才算全部不可用；每个请求只放行一次。
 			return earliestChannel, localExcludedChannelIds, time.Time{}, nil
@@ -139,8 +147,27 @@ func getRandomSatisfiedChannelSkippingSoftCooldown(param *RetryParam, group stri
 			return channel, localExcludedChannelIds, earliestExpiresAt, err
 		}
 
+		if !avoidReleased {
+			if targetAvoidID := getAffinityAvoidedChannelID(param.Ctx); targetAvoidID > 0 && channel.Id == targetAvoidID {
+				avoidedChannelID = targetAvoidID
+				RecordAffinityUncooledFallbackCandidate(param.Ctx, channel.Id, param.ModelName)
+				if !copiedExclusions {
+					localExcludedChannelIds = make(map[int]struct{}, len(excludedChannelIds)+1)
+					for channelID := range excludedChannelIds {
+						localExcludedChannelIds[channelID] = struct{}{}
+					}
+					copiedExclusions = true
+				}
+				localExcludedChannelIds[channel.Id] = struct{}{}
+				continue
+			}
+		}
+
 		entry, cooling := GetChannelSoftCooldown(param.Ctx, channel.Id, param.ModelName)
 		if !cooling {
+			if avoidedChannelID > 0 && !avoidReleased {
+				recordSoftCooldownAvoidedChannelForLog(param.Ctx, avoidedChannelID)
+			}
 			return channel, localExcludedChannelIds, earliestExpiresAt, nil
 		}
 		if earliestExpiresAt.IsZero() || entry.AvailableAt().Before(earliestExpiresAt) {

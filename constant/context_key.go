@@ -77,7 +77,7 @@ const (
 	// OpenAI Chat 流同样缓冲首段：首段就是上游错误时还没写给客户端，可以换渠道。
 	ContextKeyOpenAIStreamGateActive ContextKey = "openai_stream_gate_active"
 	ContextKeyOpenAIStreamCommitted  ContextKey = "openai_stream_committed"
-	// 已经写出正文后上游才报错：按渠道故障记冷却，但这次回复不能重来。
+	// 已经写出正文后上游才报错或断流：存 *types.NewAPIError 供外层按故障分类记冷却或对话避让，但这次回复不能重来。
 	ContextKeyUpstreamFailedAfterCommit ContextKey = "upstream_failed_after_commit"
 	// 向量响应已完整读取并校验；下游读完即断开不应丢失渠道恢复确认。
 	ContextKeyEmbeddingResponseComplete ContextKey = "embedding_response_complete"

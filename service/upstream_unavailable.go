@@ -114,7 +114,7 @@ func IsUpstreamCongestionError(err *types.NewAPIError) bool {
 }
 
 // IsTransientChannelFailure 判断可切换的渠道侧故障是否属于偶发类（第 2 类）：
-// 非硬故障、非配置错误、非真 429/明确限流配额码、非排队超限（主要是 5xx、连接失败、流中断）。
+// 非硬故障、非配置错误、非真 429/明确限流配额码、非流内数字 401-404/429 码、非排队超限（主要是 5xx、连接失败、流中断）。
 func IsTransientChannelFailure(err *types.NewAPIError) bool {
 	if !IsChannelSideFailure(err) || IsUpstreamRequestRejection(err) || IsUpstreamCongestionError(err) || IsHardChannelFailure(err) || types.IsChannelError(err) {
 		return false
@@ -122,7 +122,17 @@ func IsTransientChannelFailure(err *types.NewAPIError) bool {
 	if err.StatusCode == http.StatusTooManyRequests || hasExplicitRateLimitCode(err) {
 		return false
 	}
-	return classifyChannelSoftCooldownError(err.StatusCode, err.ToOpenAIError().Type) != "rate_limit"
+	oai := err.ToOpenAIError()
+	for _, code := range []string{
+		normalizeModelHealthText(openAIErrorCodeToString(oai.Code)),
+		normalizeModelHealthText(openAIErrorCodeToString(err.GetErrorCode())),
+	} {
+		switch code {
+		case "401", "402", "403", "404", "429":
+			return false
+		}
+	}
+	return classifyChannelSoftCooldownError(err.StatusCode, oai.Type) != "rate_limit"
 }
 
 var aliyunDataInspectionMessagePattern = regexp.MustCompile(`^(input|output)( [a-z]+)? data may contain inappropriate content`)

@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -151,7 +152,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		pending = nil
 	}
 	var upstreamErr *types.NewAPIError
-	failedAfterCommit := false
+	var failedAfterCommit *types.NewAPIError
 	sawFinish := false
 	lastForwarded := false
 	var latestUsage *dto.Usage // 接收过程中记下最近一次有效用量，失败收尾时按它结算
@@ -204,7 +205,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				return
 			}
 			// 已写出正文后才报错：这次回复不能重来。原样发出错误帧（不走普通增量转换），不发成功收尾。
-			failedAfterCommit = true
+			failedAfterCommit = types.WithOpenAIError(*oaiErr, http.StatusBadGateway)
 			writeStreamErrorAfterCommit(c, info, data, oaiErr)
 			sr.Stop(nil)
 			return
@@ -237,17 +238,18 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			return nil, types.NewError(fmt.Errorf("upstream stream ended without any content"), types.ErrorCodeEmptyResponse)
 		}
 	}
-	if failedAfterCommit || (committed && brokenStream) {
+	if failedAfterCommit != nil || (committed && brokenStream) {
 		// 写出正文后断流或报错：先补发还没发出的最后一段，再发断流错误帧（客户端据 upstream_stream_error 续写），
 		// 不补成功收尾；用量优先取上游最后一段里的真实值。
-		common.SetContextKey(c, constant.ContextKeyUpstreamFailedAfterCommit, true)
-		if !failedAfterCommit {
+		if failedAfterCommit == nil {
+			failedAfterCommit = types.NewOpenAIError(errors.New("upstream stream failed after output"), types.ErrorCodeBadResponse, http.StatusBadGateway)
 			// 只补发尾段里的实际内容，去掉结束原因：只有用量或结束标记的分段经格式转换会生成成功终态（如 Claude 的 message_stop）。
 			if !lastForwarded && lastStreamData != "" && streamChunkHasOutput(lastStreamData) {
 				_ = HandleStreamFormat(c, info, withoutFinishReason(lastStreamData), info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
 			}
 			writeStreamInterrupted(c, info)
 		}
+		common.SetContextKey(c, constant.ContextKeyUpstreamFailedAfterCommit, failedAfterCommit)
 		if latestUsage != nil {
 			usage, containStreamUsage = latestUsage, true
 		}

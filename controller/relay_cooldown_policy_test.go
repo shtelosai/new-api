@@ -1078,7 +1078,8 @@ func TestCooldownPolicyTrue429AuthBillingAndConfigErrorsKeepLegacyBehavior(t *te
 }
 
 // 已写出正文后断流不重发，覆盖 Chat、Responses、Claude 三种协议：
-// 断流一次即立即冷却渠道、下一轮走备用、61 秒后试探成功回主渠道。
+// 单次偶发断流不冷却全局渠道，同一对话下一轮避让走备用（记 avoided_channel_id 且不进 skipped_channel_ids）、
+// 别的对话仍走原渠道，60 秒后本对话回到原渠道。
 func TestCooldownPolicyStreamFailureAfterOutputNeverResends(t *testing.T) {
 	protocols := []struct {
 		name        string
@@ -1097,7 +1098,9 @@ func TestCooldownPolicyStreamFailureAfterOutputNeverResends(t *testing.T) {
 				_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n"+
 					"data: {\"error\":{\"message\":\"upstream dropped\",\"type\":\"server_error\"}}\n\n")
 			},
-			send:        func(env *cooldownPolicyEnv, session string, stream bool) *httptest.ResponseRecorder { return env.sendChat(session, stream) },
+			send: func(env *cooldownPolicyEnv, session string, stream bool) *httptest.ResponseRecorder {
+				return env.sendChat(session, stream)
+			},
 			wantErrText: "upstream dropped",
 		},
 		{
@@ -1110,7 +1113,9 @@ func TestCooldownPolicyStreamFailureAfterOutputNeverResends(t *testing.T) {
 				_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"写了一半\"}\n\n"+
 					`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"upstream dropped"}}}`+"\n\n")
 			},
-			send:        func(env *cooldownPolicyEnv, session string, stream bool) *httptest.ResponseRecorder { return env.sendResponses(session, true) },
+			send: func(env *cooldownPolicyEnv, session string, stream bool) *httptest.ResponseRecorder {
+				return env.sendResponses(session, true)
+			},
 			wantErrText: `"type":"error"`,
 		},
 		{
@@ -1129,7 +1134,9 @@ func TestCooldownPolicyStreamFailureAfterOutputNeverResends(t *testing.T) {
 					"event: error\n"+
 					`data: {"type":"error","error":{"type":"api_error","message":"upstream dropped"}}`+"\n\n")
 			},
-			send:        func(env *cooldownPolicyEnv, session string, stream bool) *httptest.ResponseRecorder { return env.sendClaude(session, true) },
+			send: func(env *cooldownPolicyEnv, session string, stream bool) *httptest.ResponseRecorder {
+				return env.sendClaude(session, true)
+			},
 			wantErrText: `"type":"error"`,
 		},
 	}
@@ -1145,6 +1152,8 @@ func TestCooldownPolicyStreamFailureAfterOutputNeverResends(t *testing.T) {
 
 			require.Equal(t, http.StatusOK, tc.send(env, "conv-stream", false).Code)
 			require.Equal(t, []string{"primary"}, env.takeHits())
+			require.Equal(t, http.StatusOK, tc.send(env, "conv-other", false).Code)
+			require.Equal(t, []string{"primary"}, env.takeHits())
 
 			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
 			w := tc.send(env, "conv-stream", true)
@@ -1154,22 +1163,34 @@ func TestCooldownPolicyStreamFailureAfterOutputNeverResends(t *testing.T) {
 			assert.NotContains(t, w.Body.String(), "[DONE]")
 
 			_, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
-			assert.True(t, cooling, "已写出内容后断流一次即应立即冷却主渠道")
+			assert.False(t, cooling, "单次偶发断流不得冷却全局渠道")
 
+			// 恢复主渠道：别的对话仍走主渠道；受断流影响的对话下一轮避让走备用，并输出 avoided_channel_id。
 			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "主渠道回复") })
 			env.clock.Advance(10 * time.Second)
+			wOther := tc.send(env, "conv-other", false)
+			require.Equal(t, http.StatusOK, wOther.Code, wOther.Body.String())
+			assert.Equal(t, []string{"primary"}, env.takeHits(), "别的对话仍应走主渠道")
+
 			wNext := tc.send(env, "conv-stream", false)
 			require.Equal(t, http.StatusOK, wNext.Code, wNext.Body.String())
-			assert.Equal(t, []string{"backup"}, env.takeHits(), "冷却期内下一轮应走备用渠道")
+			assert.Equal(t, []string{"backup"}, env.takeHits(), "同一对话下一轮应避让主渠道走备用")
+			adminInfo, _ := env.lastLogSnapshot()
+			sc, ok := adminInfo["soft_cooldown"].(map[string]interface{})
+			require.True(t, ok, "发生避让时应输出 admin_info.soft_cooldown")
+			assert.Equal(t, env.channels[0].Id, sc["avoided_channel_id"])
+			assert.Empty(t, sc["skipped_channel_ids"], "避让渠道不能写进 skipped_channel_ids")
+
+			// 备用成功后写 60 秒降级绑定：降级期内继续走备用，61 秒后回到主渠道。
+			env.clock.Advance(10 * time.Second)
+			wStayBackup := tc.send(env, "conv-stream", false)
+			require.Equal(t, http.StatusOK, wStayBackup.Code, wStayBackup.Body.String())
+			assert.Equal(t, []string{"backup"}, env.takeHits(), "60 秒降级期内应留在备用渠道")
 
 			env.clock.Advance(51 * time.Second)
-			wProbe := tc.send(env, "conv-stream", false)
-			require.Equal(t, http.StatusOK, wProbe.Code, wProbe.Body.String())
-			assert.Equal(t, []string{"primary"}, env.takeHits(), "61 秒冷却到期后试探成功应回主渠道")
-
-			wAfter := tc.send(env, "conv-stream", false)
-			require.Equal(t, http.StatusOK, wAfter.Code, wAfter.Body.String())
-			assert.Equal(t, []string{"primary"}, env.takeHits(), "试探恢复后后续请求应继续走主渠道")
+			wReturn := tc.send(env, "conv-stream", false)
+			require.Equal(t, http.StatusOK, wReturn.Code, wReturn.Body.String())
+			assert.Equal(t, []string{"primary"}, env.takeHits(), "60 秒降级到期后应回到主渠道")
 		})
 	}
 }

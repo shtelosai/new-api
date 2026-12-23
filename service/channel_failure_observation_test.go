@@ -157,6 +157,34 @@ func TestFailureClassificationCategories(t *testing.T) {
 			err:  upstream(http.StatusUnauthorized, "authentication_error", "invalid_api_key", "invalid key"),
 		},
 		{
+			name: "第3类: 流内 502 带字符串错误码 401 排除出偶发",
+			err:  upstream(http.StatusBadGateway, "upstream_error", "401", "unauthorized in stream"),
+		},
+		{
+			name: "第3类: 流内 502 带字符串错误码 402 排除出偶发",
+			err:  upstream(http.StatusBadGateway, "upstream_error", "402", "payment required in stream"),
+		},
+		{
+			name: "第3类: 流内 502 带字符串错误码 403 排除出偶发",
+			err:  upstream(http.StatusBadGateway, "upstream_error", "403", "forbidden in stream"),
+		},
+		{
+			name: "第3类: 流内 502 带字符串错误码 404 排除出偶发",
+			err:  upstream(http.StatusBadGateway, "upstream_error", "404", "not found in stream"),
+		},
+		{
+			name: "第3类: 流内 502 带字符串错误码 429 排除出偶发",
+			err:  upstream(http.StatusBadGateway, "upstream_error", "429", "too many requests in stream"),
+		},
+		{
+			name: "第3类: 流内 502 带数字错误码 429 排除出偶发",
+			err:  types.WithOpenAIError(types.OpenAIError{Type: "upstream_error", Code: float64(429), Message: "rate limit 429"}, http.StatusBadGateway),
+		},
+		{
+			name: "第3类: 流内 502 GetErrorCode 为 429 排除出偶发",
+			err:  types.WithClaudeError(types.ClaudeError{Type: "api_error", Code: "429", Message: "rate limit 429"}, http.StatusBadGateway),
+		},
+		{
 			name: "第3类: 渠道配置错误",
 			err:  types.NewError(errors.New("no keys"), types.ErrorCodeChannelNoAvailableKey),
 		},

@@ -138,10 +138,13 @@ func TestResponsesFailedStreamDoesNotBindOrAppendAnotherReply(t *testing.T) {
 			assert.Contains(t, w.Body.String(), `"type":"error"`)
 			assert.NotContains(t, w.Body.String(), "}{")
 			_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, name)
-			assert.True(t, cooling)
+			assert.False(t, cooling, "单次断流不冷却全局渠道，只对当前对话避让")
 			hosts = nil
 			requestResponsesFailover(router, name, "stream-a", true)
-			assert.Equal(t, []string{"channel-9701.test"}, hosts)
+			assert.Equal(t, []string{"channel-9701.test"}, hosts, "同一对话下一轮避开原渠道走备用")
+			hosts = nil
+			requestResponsesFailover(router, name, "stream-other", true)
+			assert.Equal(t, []string{"channel-9700.test"}, hosts, "其他对话仍走原渠道")
 		})
 	}
 }

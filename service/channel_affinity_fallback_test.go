@@ -30,22 +30,38 @@ func uniqueFallbackModel(prefix string) string {
 }
 
 func TestAffinityValueEncodingKeepsLegacyValues(t *testing.T) {
-	id, deadline := decodeAffinityValue(228)
+	id, deadline, avoid := decodeAffinityValue(228)
 	assert.Equal(t, 228, id)
 	assert.True(t, deadline.IsZero(), "旧绑定值就是渠道 ID")
+	assert.False(t, avoid)
 
 	at := time.UnixMilli(1795500000123)
 	encoded := encodeAffinityValue(228, at)
 	assert.Less(t, encoded, 0, "新格式用负数标记")
-	id, deadline = decodeAffinityValue(encoded)
+	id, deadline, avoid = decodeAffinityValue(encoded)
 	assert.Equal(t, 228, id)
 	assert.True(t, deadline.Equal(at))
+	assert.False(t, avoid)
 	assert.Equal(t, 228, encodeAffinityValue(228, time.Time{}))
 
+	// 避让标记编解码与边界：值为降级编码减去 affinityAvoidOffset，大渠道 ID 不编码。
+	avoidEncoded, ok := encodeAffinityAvoidValue(228, at)
+	require.True(t, ok)
+	assert.Equal(t, encoded-affinityAvoidOffset, avoidEncoded)
+	id, deadline, avoid = decodeAffinityValue(avoidEncoded)
+	assert.Equal(t, 228, id)
+	assert.True(t, deadline.Equal(at))
+	assert.True(t, avoid)
+	_, ok = encodeAffinityAvoidValue(affinityDeadlineFactor, at)
+	assert.False(t, ok, "渠道 ID >= affinityDeadlineFactor 不写避让标记")
+	_, ok = encodeAffinityAvoidValue(228, time.Time{})
+	assert.False(t, ok, "零期限不写避让标记")
+
 	// 渠道 ID 没有上限：大 ID 的普通绑定原样读回，不会被误当成过期的降级绑定。
-	id, deadline = decodeAffinityValue(1000228)
+	id, deadline, avoid = decodeAffinityValue(1000228)
 	assert.Equal(t, 1000228, id)
 	assert.True(t, deadline.IsZero())
+	assert.False(t, avoid)
 	assert.Equal(t, 1000228, encodeAffinityValue(1000228, at), "大 ID 不做降级编码")
 }
 
@@ -101,8 +117,9 @@ func TestFallbackAffinityCoversChannelThatFailedInThisRequest(t *testing.T) {
 	require.True(t, ok)
 	assert.InDelta(t, 60, w.TTL.Seconds(), 2)
 	assert.True(t, w.Conditional && w.ExpectAbsent, "新的降级绑定：本请求没读到绑定，要求写入时仍没有绑定")
-	id, deadline := decodeAffinityValue(w.Value)
+	id, deadline, avoid := decodeAffinityValue(w.Value)
 	assert.Equal(t, backup, id)
+	assert.False(t, avoid)
 	assert.InDelta(t, 60, time.Until(deadline).Seconds(), 2)
 }
 
@@ -174,15 +191,17 @@ func TestFallbackRenewalNeverPassesDeadlineWithShortNormalTTL(t *testing.T) {
 	w, ok := affinityBindingValue(c, "k", 2, 10*time.Second)
 	require.True(t, ok)
 	assert.LessOrEqual(t, w.TTL, time.Until(deadline)+time.Millisecond)
-	_, kept := decodeAffinityValue(w.Value)
+	_, kept, avoid := decodeAffinityValue(w.Value)
 	assert.True(t, kept.Equal(deadline), "续绑沿用原期限")
+	assert.False(t, avoid)
 	assert.True(t, w.Conditional && !w.ExpectAbsent && w.Expect == raw, "续绑要求当前值仍是读到的那条")
 
 	w, ok = affinityBindingValue(c, "k", 2, 2*time.Second)
 	require.True(t, ok)
 	assert.Equal(t, 2*time.Second, w.TTL, "普通 TTL 更短就按普通 TTL")
-	_, kept = decodeAffinityValue(w.Value)
+	_, kept, avoid = decodeAffinityValue(w.Value)
 	assert.True(t, kept.Equal(deadline))
+	assert.False(t, avoid)
 
 	// 选路读到的是别的渠道（本请求换了渠道成功）：不沿用那个期限。
 	w, _ = affinityBindingValue(c, "k", 3, time.Hour)
@@ -376,6 +395,128 @@ func TestFallbackRenewalDoesNotRecreateBindingDeletedMeanwhile(t *testing.T) {
 			RecordChannelAffinity(slow, backup)
 			_, found = GetPreferredChannelByAffinity(newTworkSessionAffinityContext("/v1/responses", model, session), model, "default")
 			assert.False(t, found, "已删的绑定不能被续绑重建")
+		})
+	}
+}
+
+// ⑨ 避让标记：写入、读取、过期、大渠道 ID/无亲和键/熔断不写、以及比较写入（同对话并发写回主渠道时不覆盖）。
+// 内存与 miniredis 两种缓存各跑一遍。
+func TestAffinityAvoidMarkerReadExpireAndCompareAndSet(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, backend := range []string{"memory", "redis"} {
+		t.Run(backend, func(t *testing.T) {
+			setupChannelSoftCooldownTest(t, true, 60)
+			now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+			restoreClock := SetCooldownClockForTest(func() time.Time { return now })
+			t.Cleanup(restoreClock)
+
+			var hook *redisCmdCounterHook
+			if backend == "redis" {
+				mr := miniredis.RunT(t)
+				client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+				hook = &redisCmdCounterHook{}
+				client.AddHook(hook)
+				originalRDB, originalEnabled := common.RDB, common.RedisEnabled
+				common.RDB, common.RedisEnabled = client, true
+				ResetSoftCooldownAndAffinityCachesForTest()
+				t.Cleanup(func() {
+					common.RDB, common.RedisEnabled = originalRDB, originalEnabled
+					ResetSoftCooldownAndAffinityCachesForTest()
+					_ = client.Close()
+				})
+			}
+
+			const primary, backup = 93081, 93082
+			modelName := uniqueFallbackModel("avoid-" + backend)
+			withAffinityPriorities(t, map[int]int64{primary: 100, backup: 90})
+			session := fmt.Sprintf("s-avoid-%s-%d", backend, time.Now().UnixNano())
+
+			// 1. 无亲和键、大渠道 ID、缓存已熔断均不写。
+			noKeyCtx, _ := gin.CreateTestContext(nil)
+			AvoidChannelForCurrentConversation(noKeyCtx, primary)
+
+			bigIDCtx := newTworkSessionAffinityContext("/v1/responses", modelName, session+"-big")
+			_, _ = GetPreferredChannelByAffinity(bigIDCtx, modelName, "default")
+			AvoidChannelForCurrentConversation(bigIDCtx, affinityDeadlineFactor)
+			_, found := GetPreferredChannelByAffinity(newTworkSessionAffinityContext("/v1/responses", modelName, session+"-big"), modelName, "default")
+			assert.False(t, found)
+
+			circuitCtx := newTworkSessionAffinityContext("/v1/responses", modelName, session+"-circuit")
+			_, _ = GetPreferredChannelByAffinity(circuitCtx, modelName, "default")
+			recordSoftCooldownCacheAccessForLog(circuitCtx, true)
+			if hook != nil {
+				hook.take()
+			}
+			AvoidChannelForCurrentConversation(circuitCtx, primary)
+			if hook != nil {
+				assert.Empty(t, hook.take(), "缓存已熔断时不得再写避让标记到 Redis")
+			}
+
+			// 2. 写入避让标记 -> 未过期读到时返回 0,false，记录 snapshot(RawValue=原值,ChannelID=0,Deadline=零) 与被避让渠道 ID。
+			writer := newTworkSessionAffinityContext("/v1/responses", modelName, session)
+			_, _ = GetPreferredChannelByAffinity(writer, modelName, "default")
+			t.Cleanup(func() { ClearCurrentChannelAffinityCache(writer) })
+			AvoidChannelForCurrentConversation(writer, primary)
+
+			reader := newTworkSessionAffinityContext("/v1/responses", modelName, session)
+			id, found := GetPreferredChannelByAffinity(reader, modelName, "default")
+			assert.False(t, found)
+			assert.Zero(t, id)
+			assert.Equal(t, primary, getAffinityAvoidedChannelID(reader))
+			snap, hasSnap := getAffinityBindingSnapshot(reader)
+			require.True(t, hasSnap)
+			assert.Zero(t, snap.ChannelID)
+			assert.True(t, snap.Deadline.IsZero())
+			decodedID, decodedDeadline, decodedAvoid := decodeAffinityValue(snap.RawValue)
+			assert.Equal(t, primary, decodedID)
+			assert.True(t, decodedAvoid)
+			assert.Equal(t, now.Add(60*time.Second).UnixMilli(), decodedDeadline.UnixMilli())
+
+			// 3. 并发写回主渠道时，基于避让快照的降级比较写入不得覆盖主渠道。
+			RecordAffinityUncooledFallbackCandidate(reader, primary, modelName)
+			fast := newTworkSessionAffinityContext("/v1/responses", modelName, session)
+			_, _ = GetPreferredChannelByAffinity(fast, modelName, "default")
+			RecordChannelAffinity(fast, primary) // 同对话并发请求已写回主渠道
+
+			RecordChannelAffinity(reader, backup) // 慢请求拿旧避让快照做比较写入，不能盖回备用
+			check := newTworkSessionAffinityContext("/v1/responses", modelName, session)
+			id, found = GetPreferredChannelByAffinity(check, modelName, "default")
+			require.True(t, found)
+			assert.Equal(t, primary, id, "同对话并发写回主渠道后，避让比较写入不得覆盖主渠道")
+
+			// 4. 无并发修改时，避让后备用成功通过比较写入成功转为 60s 降级绑定。
+			soloSession := session + "-cas-ok"
+			soloW := newTworkSessionAffinityContext("/v1/responses", modelName, soloSession)
+			_, _ = GetPreferredChannelByAffinity(soloW, modelName, "default")
+			t.Cleanup(func() { ClearCurrentChannelAffinityCache(soloW) })
+			AvoidChannelForCurrentConversation(soloW, primary)
+
+			soloR := newTworkSessionAffinityContext("/v1/responses", modelName, soloSession)
+			_, found = GetPreferredChannelByAffinity(soloR, modelName, "default")
+			require.False(t, found)
+			require.Equal(t, primary, getAffinityAvoidedChannelID(soloR))
+			RecordAffinityUncooledFallbackCandidate(soloR, primary, modelName)
+			RecordChannelAffinity(soloR, backup)
+
+			afterBackup := newTworkSessionAffinityContext("/v1/responses", modelName, soloSession)
+			id, found = GetPreferredChannelByAffinity(afterBackup, modelName, "default")
+			require.True(t, found)
+			assert.Equal(t, backup, id)
+			assert.Zero(t, getAffinityAvoidedChannelID(afterBackup))
+
+			// 5. 过期后当没有绑定，不再记录被避让渠道 ID。
+			expSession := session + "-exp"
+			expW := newTworkSessionAffinityContext("/v1/responses", modelName, expSession)
+			_, _ = GetPreferredChannelByAffinity(expW, modelName, "default")
+			t.Cleanup(func() { ClearCurrentChannelAffinityCache(expW) })
+			AvoidChannelForCurrentConversation(expW, primary)
+
+			now = now.Add(61 * time.Second)
+			expR := newTworkSessionAffinityContext("/v1/responses", modelName, expSession)
+			id, found = GetPreferredChannelByAffinity(expR, modelName, "default")
+			assert.False(t, found)
+			assert.Zero(t, id)
+			assert.Zero(t, getAffinityAvoidedChannelID(expR), "过期的避让标记应当作无绑定")
 		})
 	}
 }

@@ -84,6 +84,7 @@ type channelSoftCooldownLogInfo struct {
 	Seconds                 int
 	ReasonClass             string
 	SkippedChannelIDs       []int
+	AvoidedChannelID        int
 	CacheBackend            string
 	CacheDegraded           bool
 	AffinityCleared         bool
@@ -269,6 +270,16 @@ func recordSoftCooldownSkippedChannelForLog(c *gin.Context, channelID int) {
 	info.SkippedChannelIDs = append(info.SkippedChannelIDs, channelID)
 }
 
+func recordSoftCooldownAvoidedChannelForLog(c *gin.Context, channelID int) {
+	if channelID <= 0 {
+		return
+	}
+	info := getOrCreateSoftCooldownLogInfo(c)
+	if info != nil {
+		info.AvoidedChannelID = channelID
+	}
+}
+
 func RecordAffinityClearedForLog(c *gin.Context) {
 	info := getOrCreateSoftCooldownLogInfo(c)
 	if info != nil {
@@ -295,7 +306,7 @@ func AppendChannelSoftCooldownAdminInfo(c *gin.Context, adminInfo map[string]int
 	if !hasInfo {
 		return
 	}
-	if !info.Applied && len(info.SkippedChannelIDs) == 0 && !info.CacheDegraded && !info.AffinityCleared && info.ReasonClass == "" {
+	if !info.Applied && len(info.SkippedChannelIDs) == 0 && !info.CacheDegraded && !info.AffinityCleared && info.ReasonClass == "" && info.AvoidedChannelID == 0 {
 		return
 	}
 	streamCommitted := common.GetContextKeyBool(c, constant.ContextKeyClaudeStreamCommitted) || TworkResponsesStreamCommitted(c)
@@ -303,7 +314,7 @@ func AppendChannelSoftCooldownAdminInfo(c *gin.Context, adminInfo map[string]int
 	if cacheBackend == "" {
 		cacheBackend = channelSoftCooldownCacheBackend()
 	}
-	adminInfo["soft_cooldown"] = map[string]interface{}{
+	softCooldown := map[string]interface{}{
 		"applied":                   info.Applied,
 		"seconds":                   info.Seconds,
 		"reason_class":              info.ReasonClass,
@@ -313,6 +324,10 @@ func AppendChannelSoftCooldownAdminInfo(c *gin.Context, adminInfo map[string]int
 		"stream_semantic_committed": streamCommitted,
 		"affinity_cleared":          info.AffinityCleared,
 	}
+	if info.AvoidedChannelID > 0 {
+		softCooldown["avoided_channel_id"] = info.AvoidedChannelID
+	}
+	adminInfo["soft_cooldown"] = softCooldown
 }
 
 func RecordChannelSoftFailoverOutcome(c *gin.Context, outcome string) {

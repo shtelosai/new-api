@@ -77,11 +77,12 @@ func resetAttemptStreamState(c *gin.Context) {
 	for _, key := range []constant.ContextKey{
 		constant.ContextKeyClaudeStreamGateActive, constant.ContextKeyClaudeStreamCommitted,
 		constant.ContextKeyOpenAIStreamGateActive, constant.ContextKeyOpenAIStreamCommitted,
-		constant.ContextKeyTworkResponsesStreamCommitted, constant.ContextKeyUpstreamFailedAfterCommit,
+		constant.ContextKeyTworkResponsesStreamCommitted,
 		constant.ContextKeyEmbeddingResponseComplete,
 	} {
 		common.SetContextKey(c, key, false)
 	}
+	common.SetContextKey(c, constant.ContextKeyUpstreamFailedAfterCommit, nil)
 }
 
 // relayOutputCommitted 判断是否已经把实际回复写给了客户端；只发过心跳或缓冲中的流不算，还能换渠道。
@@ -164,9 +165,10 @@ func relayAttemptLimit(c *gin.Context, relayFormat types.RelayFormat) int {
 
 // recordChannelSoftCooldownForRelay 按三类故障规则处理渠道冷却与会话粘性：
 // 1. 排队超限（gateway_concurrency_limit / gateway_queue_full）：不冷却渠道、不计次；
-// 2. 未写出内容的偶发（非硬故障/配置错误/明确限流码/排队；只写过心跳不算已写出）：首次记计数，>=3 秒持续失败才冷却；
-// 3. 其余（真 429、明确限流码、鉴权/欠费/配置错误、已写出内容后的失败、试探或冷却期内失败）：照旧立即冷却。
-// 第 1、2 类未冷却渠道时，清当前对话原粘性并记为未冷却降级候选，备用成功后按备用成功时刻 + 冷却时长写降级绑定。
+// 2. 偶发故障（非硬故障/配置错误/真 429/流内数字 401-404、429 码/明确限流码/排队，含已写出内容后的偶发断流）：首次记计数，>=3 秒持续失败才冷却；
+// 3. 其余（真 429、明确限流码、流内数字 401-404/429 码、鉴权/欠费/配置错误、试探或冷却期内失败）：照旧立即冷却。
+// 第 1、2 类未冷却渠道时，清当前对话原粘性：未写出内容记为未冷却降级候选（备用成功后按备用成功时刻 + 冷却时长写降级绑定），
+// 已写出内容则在当前对话亲和键写入避让标记（下一轮避开原渠道，冷却了的不写）。
 func recordChannelSoftCooldownForRelay(c *gin.Context, relayFormat types.RelayFormat, relayInfo *relaycommon.RelayInfo, channelID int, modelName string, newAPIError *types.NewAPIError) int {
 	if !softFailureCooldownEnabledForRelay(c, relayFormat) {
 		return 0
@@ -186,7 +188,7 @@ func recordChannelSoftCooldownForRelay(c *gin.Context, relayFormat types.RelayFo
 	switch {
 	case service.IsUpstreamCongestionError(newAPIError):
 		uncooledReason = "congestion"
-	case !relayOutputCommitted(c) && service.IsTransientChannelFailure(newAPIError):
+	case service.IsTransientChannelFailure(newAPIError):
 		coolingOrProbe, canceled := service.IsChannelCoolingOrRecoveryProbe(c, channelID, modelName)
 		if canceled {
 			return 0
@@ -215,6 +217,9 @@ func recordChannelSoftCooldownForRelay(c *gin.Context, relayFormat types.RelayFo
 	}
 	if service.DeleteCurrentChannelAffinityBinding(c) {
 		service.RecordAffinityClearedForLog(c)
+	}
+	if uncooledReason != "" && relayOutputCommitted(c) {
+		service.AvoidChannelForCurrentConversation(c, channelID)
 	}
 	return strikes
 }
@@ -427,14 +432,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		if newAPIError == nil {
 			relayInfo.LastError = nil
-			failedAfterCommit := common.GetContextKeyBool(c, constant.ContextKeyUpstreamFailedAfterCommit)
+			failedAfterCommitErr, _ := common.GetContextKeyType[*types.NewAPIError](c, constant.ContextKeyUpstreamFailedAfterCommit)
+			failedAfterCommit := failedAfterCommitErr != nil
 			if failedAfterCommit && useSoftFailureCooldown && !relayRequestContextDone(c) {
-				strikes := service.RecordChannelFailureCooldown(c, channel.Id, relayInfo.OriginModelName, http.StatusBadGateway, "stream_error")
+				strikes := recordChannelSoftCooldownForRelay(c, relayFormat, relayInfo, channel.Id, relayInfo.OriginModelName, failedAfterCommitErr)
 				disableChannelModelAfterFailure(c, channel, relayInfo.OriginModelName,
 					types.NewOpenAIError(errors.New("upstream stream failed after output"), types.ErrorCodeBadResponse, http.StatusBadGateway), strikes)
-				if service.DeleteCurrentChannelAffinityBinding(c) {
-					service.RecordAffinityClearedForLog(c)
-				}
 			}
 			if !failedAfterCommit && relayUpstreamFinished(c, relayInfo) {
 				common.SetContextKey(c, constant.ContextKeyTworkRelaySucceeded, true)
