@@ -250,6 +250,19 @@ func TestAsyncRejectsUnsupportedAndInvalidBeforeSubmission(t *testing.T) {
 	}
 }
 
+// runOnce 同步推进一轮，不能与 Start 混用：先各取一批再一起推进，同一任务一轮只走一步。
+func (m *AsyncManager) runOnce(ctx context.Context) error {
+	transfers, err := m.nextTransfers()
+	if err != nil {
+		return err
+	}
+	polls, err := m.nextPolls()
+	if err != nil {
+		return err
+	}
+	return m.advanceAll(ctx, append(transfers, polls...))
+}
+
 // get 不读 payload，断言库内参考图须单独查这一列。
 func storedPayload(t *testing.T, manager *AsyncManager, key string) []byte {
 	t.Helper()
@@ -1026,7 +1039,9 @@ func TestAsyncPollingContinuesWhileTransfersAreStuck(t *testing.T) {
 
 // 查询每隔几秒就有一次，不能每次都把数 MB 参考图读出来再写回去；参考图要留到终态才清。
 func TestAsyncPollingNeitherLoadsNorDropsStoredInputs(t *testing.T) {
+	polls := 0
 	provider := &Kie{BaseURL: "https://kie.example", Client: &http.Client{Transport: testTransport(func(*http.Request) (*http.Response, error) {
+		polls++
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"code":200,"data":{"taskId":"up","state":"generating"}}`))}, nil
 	})}}
 	manager, err := openAsyncManager(AsyncConfig{Enabled: true, DataDir: filepath.Join(t.TempDir(), "tasks"), Workers: 1, MaxPending: 2, TaskTimeoutSeconds: 3600, RetentionHours: 24}, map[string]Route{"kie": {AsyncProvider: provider}}, &http.Client{}, time.Millisecond)
@@ -1035,7 +1050,7 @@ func TestAsyncPollingNeitherLoadsNorDropsStoredInputs(t *testing.T) {
 	manager.lastCleanup = time.Now()
 	const size = 4 << 20
 	key := asyncTaskKey("kie", "big")
-	require.NoError(t, manager.db.Create(&asyncTask{Key: key, JobID: "big", Route: "kie", Status: "running", ProviderTaskID: "up", Payload: make([]byte, size), DeadlineAt: time.Now().Add(time.Hour).Unix()}).Error)
+	require.NoError(t, manager.db.Create(&asyncTask{Key: key, JobID: "big", Route: "kie", Status: "unknown", ProviderTaskID: "up", Payload: make([]byte, size), DeadlineAt: time.Now().Add(time.Hour).Unix()}).Error)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	require.NoError(t, manager.runOnce(context.Background()))
@@ -1044,7 +1059,7 @@ func TestAsyncPollingNeitherLoadsNorDropsStoredInputs(t *testing.T) {
 	task, err := manager.get("kie", "big")
 	require.NoError(t, err)
 	assert.Equal(t, "running", task.Status)
-	assert.NotZero(t, task.UpdatedAt)
+	assert.Equal(t, 1, polls)
 	assert.Len(t, storedPayload(t, manager, key), size)
 }
 

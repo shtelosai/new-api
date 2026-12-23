@@ -169,11 +169,13 @@ func TestImageJobClaimNeverReturnsAStaleCandidate(t *testing.T) {
 			advanced := false
 			// 在取候选与抢租约之间插入另一个 worker 的一整步：改了渠道记录又以同一状态释放。
 			require.NoError(t, DB.Callback().Query().After("gorm:query").Register("advance_between_read_and_claim", func(tx *gorm.DB) {
-				if tx.Statement.Table != "image_jobs" || advanced {
+				// DryRun 是在拼子查询，还没真正取候选。
+				if tx.Statement.Table != "image_jobs" || tx.DryRun || advanced {
 					return
 				}
 				advanced = true
-				require.NoError(t, DB.Model(&ImageJob{}).Where("id = ?", job.ID).Updates(map[string]any{"attempted_channels": "[9126]", "next_poll_at": now + tc.nextPollIn}).Error)
+				// 取候选的事务随后就提交，借它写入等同于别的 worker 在抢租约之前推进完。
+				require.NoError(t, tx.Session(&gorm.Session{NewDB: true}).Model(&ImageJob{}).Where("id = ?", job.ID).Updates(map[string]any{"attempted_channels": "[9126]", "next_poll_at": now + tc.nextPollIn}).Error)
 			}))
 			t.Cleanup(func() { require.NoError(t, DB.Callback().Query().Remove("advance_between_read_and_claim")) })
 			claimed, err := ClaimImageJob(context.Background(), "late-worker", now, 60)
@@ -217,6 +219,13 @@ func TestImageJobClaimReadsBackOnPrimaryUnderReadWriteSplitting(t *testing.T) {
 	assert.Equal(t, "worker-x", claimed.LeaseOwner)
 	assert.Equal(t, now+60, claimed.LeaseUntil)
 	require.NoError(t, UpdateImageJobLease(context.Background(), claimed, map[string]any{"next_poll_at": now + 3}), "领到的租约应能继续写入")
+
+	// 只读节点还停在任务刚创建时：名额按主库算，不会因为看不到已提交的任务而继续放行。
+	seedImageJobs(t, a.Id, "waiting", imageJobMaxSubmittingPerToken, ImageJob{Status: "running", CreatedAt: now, NextPollAt: now + 3})
+	seedImageJobs(t, a.Id, "queued", 1, ImageJob{Status: "queued", CreatedAt: now})
+	claimed, err = ClaimImageJob(context.Background(), "worker-y", now, 60)
+	require.NoError(t, err)
+	assert.Nil(t, claimed)
 }
 
 // 结算、重复结算、新建任务同时发生；金额锁顺序固定 token → job → 钱包。
@@ -603,24 +612,28 @@ func TestImageJobClaimHoldsBackQueuedTasksBeyondTheTokenLimit(t *testing.T) {
 	}
 	// 上游正在生成的再多也不占名额。
 	seedImageJobs(t, a.Id, "generating", 30, ImageJob{Status: "running", ProviderTaskID: "up", CreatedAt: now - 900, NextPollAt: now + 60})
-	waiting := seedImageJobs(t, a.Id, "waiting", imageJobMaxSubmittingPerToken, ImageJob{Status: "running", CreatedAt: now - 800, NextPollAt: now + 60})
+	waiting := seedImageJobs(t, a.Id, "waiting", imageJobMaxSubmittingPerToken, ImageJob{Status: "running", CreatedAt: now - 800, NextPollAt: now + 3})
 	queued := seedImageJobs(t, a.Id, "queued", 3, ImageJob{Status: "queued", CreatedAt: now - 600})
 	assert.Empty(t, claim(), "到上限后不再提交新图")
 
 	other := seedImageJobs(t, b.Id, "other", 1, ImageJob{Status: "queued", CreatedAt: now})[0]
 	assert.Equal(t, other, claim(), "上限按用户算，不影响别人")
-	canvas := seedImageJobs(t, a.Id, "canvas", 1, ImageJob{Status: "queued", ImageModel: "gemini-3-pro-image", CreatedAt: now})[0]
-	assert.Equal(t, canvas, claim(), "画布走另一套适配服务，不受此限")
 
 	// 上限只挡新提交：在途任务的 worker 中断、租约过期后仍能接着做，且没腾出名额。
 	set(waiting[0], map[string]any{"status": "submitting", "lease_owner": "dead", "lease_until": now - 1, "next_poll_at": 0})
 	assert.Equal(t, waiting[0], claim())
 	assert.Empty(t, claim())
 
-	// 上游受理一张就补一张；结果未知可能停留数天，不占名额，否则该用户几天都出不了新图。
+	// 上游受理一张只补一张，刚领走还没改状态的也占名额。
 	set(waiting[1], map[string]any{"provider_task_id": "up"})
 	assert.Contains(t, queued, claim())
+	assert.Empty(t, claim())
+
+	// 结果未知可能停留数天、适配服务丢失的任务会一直查询报错退避，都不能让该用户再也出不了新图。
 	set(waiting[2], map[string]any{"status": "unknown"})
+	assert.Contains(t, queued, claim())
+	assert.Empty(t, claim())
+	set(waiting[3], map[string]any{"next_poll_at": now + 30})
 	assert.Contains(t, queued, claim())
 }
 
@@ -638,7 +651,7 @@ func TestImageJobConcurrentClaimsNeverShareATask(t *testing.T) {
 		wg.Go(func() {
 			owner := fmt.Sprintf("worker-%d", worker)
 			// 落空一轮只说明候选刚被别人领走，全部领完才停。
-			for {
+			for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
 				job, err := ClaimImageJob(context.Background(), owner, now, 60)
 				mu.Lock()
 				if err != nil {

@@ -96,7 +96,6 @@ type AsyncManager struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	loop        sync.WaitGroup
-	process     sync.Mutex
 	subMu       sync.Mutex
 	subCalls    sync.WaitGroup
 	subActive   map[string]string
@@ -191,8 +190,6 @@ func (m *AsyncManager) Close() error {
 	m.close.Do(func() {
 		m.cancel()
 		m.loop.Wait()
-		m.process.Lock()
-		defer m.process.Unlock()
 		m.subCalls.Wait()
 		db, err := m.db.DB()
 		if err == nil {
@@ -289,21 +286,6 @@ func (m *AsyncManager) create(route string, request *AsyncRequest) (*asyncTask, 
 		return nil, apiErr
 	}
 	return &task, nil
-}
-
-// runOnce 同步推进一轮：先各取一批再一起推进，同一任务一轮只走一步。
-func (m *AsyncManager) runOnce(ctx context.Context) error {
-	m.process.Lock()
-	defer m.process.Unlock()
-	transfers, err := m.nextTransfers()
-	if err != nil {
-		return err
-	}
-	polls, err := m.nextPolls()
-	if err != nil {
-		return err
-	}
-	return m.advanceAll(ctx, append(transfers, polls...))
 }
 
 // nextTransfers 取待提交和待下载的任务；这些步骤持有整张图片，并发受 workers 限制。
@@ -646,7 +628,7 @@ func (m *AsyncManager) cleanup() error {
 			return err
 		}
 	}
-	// 超时的 unknown 不会再被 runOnce 推进，只清提示词与参考图；状态和请求哈希保留，同 ID 重放仍不生成。
+	// 超时的 unknown 不会再被推进，只清提示词与参考图；状态和请求哈希保留，同 ID 重放仍不生成。
 	var unknown []asyncTask
 	if err := m.db.Select("key").Where("status = ? AND deadline_at <= ? AND payload IS NOT NULL", "unknown", time.Now().Unix()).Limit(100).Find(&unknown).Error; err != nil {
 		return err
@@ -691,7 +673,7 @@ func apimartNativeSize(ratio, resolution string) (string, bool) {
 	return values[index], ok && known
 }
 
-// submitSub2API owns its task until the final durable update. runOnce snapshots
+// submitSub2API owns its task until the final durable update. nextTransfers snapshots
 // active keys under the same lock so it cannot advance an obsolete task copy.
 func (m *AsyncManager) submitSub2API(p *Sub2API, task asyncTask, request AsyncRequest) {
 	defer m.subCalls.Done()
