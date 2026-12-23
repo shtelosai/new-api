@@ -26,8 +26,10 @@ const (
 	// 降级绑定值 = -(渠道 ID + 期限 Unix 毫秒 × 系数)，约 -1.8e18，在 int64 内；用负数标记新格式，
 	// 普通绑定仍是正的渠道 ID，取值范围不受影响。渠道 ID 不小于系数时不做降级（生产最大 289）。
 	affinityDeadlineFactor = 1_000_000
-	// 避让标记值 = 降级编码值 - affinityAvoidOffset，约 -5.8e18，仍在 int64 内；解码时取负后 >= 该偏移量即为避让标记。
-	affinityAvoidOffset = 4_000_000_000_000_000_000
+	// 避让标记值 = -(渠道 ID + 期限 Unix 秒 × 系数)，约 -1.8e15；与毫秒级降级绑定（约 1.8e12）用该阈值区分：
+	// v/系数 < 100_000_000_000 为秒级避让标记（覆盖到公元 5138 年），>= 该阈值为毫秒级降级绑定（1973 年之后）。
+	// 兼容旧版本：旧代码按毫秒解码会得到 1970 年初已过期的期限，视为没有绑定，滚动发布混跑与回滚都无害。
+	affinityAvoidTimestampThreshold = 100_000_000_000
 	// 降级期限剩得比这还少就不再写绑定，交给下一请求按优先级选。要大于缓存写超时（cachex 默认 2 秒）：
 	// 通过检查的写入在期限前就完成或超时，不会在期限后才落下、盖掉并发请求刚写回的主渠道绑定。
 	minFallbackBindingTTL = 3 * time.Second
@@ -65,7 +67,11 @@ func encodeAffinityAvoidValue(channelID int, deadline time.Time) (int, bool) {
 	if deadline.IsZero() || channelID <= 0 || channelID >= affinityDeadlineFactor {
 		return 0, false
 	}
-	return encodeAffinityValue(channelID, deadline) - affinityAvoidOffset, true
+	sec := deadline.Unix()
+	if sec <= 0 || sec >= affinityAvoidTimestampThreshold {
+		return 0, false
+	}
+	return -(channelID + int(sec)*affinityDeadlineFactor), true
 }
 
 func decodeAffinityValue(value int) (int, time.Time, bool) {
@@ -73,12 +79,11 @@ func decodeAffinityValue(value int) (int, time.Time, bool) {
 		return value, time.Time{}, false
 	}
 	v := -value
-	avoid := false
-	if v >= affinityAvoidOffset {
-		avoid = true
-		v -= affinityAvoidOffset
+	ts := int64(v / affinityDeadlineFactor)
+	if ts < affinityAvoidTimestampThreshold {
+		return v % affinityDeadlineFactor, time.Unix(ts, 0), true
 	}
-	return v % affinityDeadlineFactor, time.UnixMilli(int64(v / affinityDeadlineFactor)), avoid
+	return v % affinityDeadlineFactor, time.UnixMilli(ts), false
 }
 
 func setAffinityAvoidedChannelID(c *gin.Context, channelID int) {
@@ -94,23 +99,27 @@ func getAffinityAvoidedChannelID(c *gin.Context) int {
 	return c.GetInt(ginKeyAffinityAvoidedChannelID)
 }
 
-// AvoidChannelForCurrentConversation 在当前对话的亲和键里写入避让标记：仅让本对话在冷却时长内避开原渠道，不冷却全局渠道。
-func AvoidChannelForCurrentConversation(c *gin.Context, channelID int) {
+// AvoidChannelForCurrentConversation 在当前对话的亲和键里原子写入避让标记：仅让本对话在冷却时长内避开原渠道，不冷却全局渠道。
+// 写入成功返回 true；无亲和键、渠道 ID 超限、缓存已熔断或写入失败时返回 false。
+func AvoidChannelForCurrentConversation(c *gin.Context, channelID int) bool {
 	if c == nil || channelID <= 0 || channelID >= affinityDeadlineFactor || softCooldownCacheCircuitOpen(c) {
-		return
+		return false
 	}
 	cacheKey, _, ok := getChannelAffinityContext(c)
 	if !ok || cacheKey == "" {
-		return
+		return false
 	}
 	ttl := time.Duration(operation_setting.GetSoftFailureCooldownSeconds()) * time.Second
 	val, valid := encodeAffinityAvoidValue(channelID, CooldownNow().Add(ttl))
 	if !valid {
-		return
+		return false
 	}
-	if _, err := writeAffinityBinding(cacheKey, affinityBindingWrite{Value: val, TTL: ttl}); err != nil {
+	written, err := writeAffinityBinding(cacheKey, affinityBindingWrite{Value: val, TTL: ttl})
+	if err != nil {
 		common.SysError(fmt.Sprintf("channel affinity avoid write failed: key=%s, err=%v", cacheKey, err))
+		return false
 	}
+	return written
 }
 
 // affinityChannelPriority 取渠道优先级；测试里替换。

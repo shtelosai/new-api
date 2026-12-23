@@ -205,6 +205,81 @@ func TestFailureClassificationCategories(t *testing.T) {
 		})
 	}
 
+	t.Run("分类交叉校验_渠道故障_排队超限_立即冷却", func(t *testing.T) {
+		crossCases := []struct {
+			name            string
+			err             *types.NewAPIError
+			wantChannelSide bool
+			wantCongestion  bool
+			wantTransient   bool
+		}{
+			{
+				name:            "invalid_request_error + 字符串 429 算渠道故障且立即冷却",
+				err:             upstream(http.StatusBadGateway, "invalid_request_error", "429", "rate limited"),
+				wantChannelSide: true,
+			},
+			{
+				name:            "invalid_request_error + 数字 429 算渠道故障且立即冷却",
+				err:             types.WithOpenAIError(types.OpenAIError{Type: "invalid_request_error", Code: float64(429), Message: "rate limited"}, http.StatusBadGateway),
+				wantChannelSide: true,
+			},
+			{
+				name:            "invalid_request_error + rate_limit_exceeded 算渠道故障且立即冷却",
+				err:             upstream(http.StatusBadGateway, "invalid_request_error", "rate_limit_exceeded", "rate limit exceeded"),
+				wantChannelSide: true,
+			},
+			{
+				name:            "upstream_error + rate_limit_error 算渠道故障且立即冷却",
+				err:             upstream(http.StatusBadGateway, "upstream_error", "rate_limit_error", "rate limit error"),
+				wantChannelSide: true,
+			},
+			{
+				name:            "upstream_error + rate_limit 算渠道故障且立即冷却",
+				err:             upstream(http.StatusBadGateway, "upstream_error", "rate_limit", "rate limited"),
+				wantChannelSide: true,
+			},
+			{
+				name:            "type=rate_limit_error + code=gateway_concurrency_limit 仍为排队超限",
+				err:             upstream(http.StatusBadGateway, "rate_limit_error", "gateway_concurrency_limit", "Concurrency limit exceeded for account"),
+				wantChannelSide: true,
+				wantCongestion:  true,
+			},
+			{
+				name:            "Claude type=rate_limit_error + code=gateway_concurrency_limit 仍为排队超限",
+				err:             parseClaudeErr(`{"type":"error","error":{"type":"rate_limit_error","code":"gateway_concurrency_limit","message":"Concurrency limit exceeded for account"}}`, http.StatusInternalServerError),
+				wantChannelSide: true,
+				wantCongestion:  true,
+			},
+			{
+				name:            "普通 invalid_request_error 400 不算渠道故障",
+				err:             upstream(http.StatusBadRequest, "invalid_request_error", "", "messages: field required"),
+				wantChannelSide: false,
+			},
+			{
+				name:            "普通 invalid_request_error 500 不算渠道故障",
+				err:             upstream(http.StatusInternalServerError, "invalid_request_error", "", "messages: field required"),
+				wantChannelSide: false,
+			},
+			{
+				name:            "context_length_exceeded 400 不算渠道故障",
+				err:             upstream(http.StatusBadRequest, "invalid_request_error", "context_length_exceeded", "This model's maximum context length is 128000 tokens."),
+				wantChannelSide: false,
+			},
+			{
+				name:            "context_length_exceeded 502 不算渠道故障",
+				err:             upstream(http.StatusBadGateway, "invalid_request_error", "context_length_exceeded", "This model's maximum context length is 128000 tokens."),
+				wantChannelSide: false,
+			},
+		}
+		for _, cc := range crossCases {
+			t.Run(cc.name, func(t *testing.T) {
+				assert.Equal(t, cc.wantChannelSide, IsChannelSideFailure(cc.err))
+				assert.Equal(t, cc.wantCongestion, IsUpstreamCongestionError(cc.err))
+				assert.Equal(t, cc.wantTransient, IsTransientChannelFailure(cc.err))
+			})
+		}
+	})
+
 	t.Run("Claude 错误序列化仅在上游自带 code 时包含 code 字段", func(t *testing.T) {
 		withoutCode := parseClaudeErr(`{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}`, http.StatusTooManyRequests)
 		rawWithout, err := common.Marshal(withoutCode.ToClaudeError())

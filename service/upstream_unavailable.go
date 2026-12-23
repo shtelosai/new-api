@@ -113,14 +113,11 @@ func IsUpstreamCongestionError(err *types.NewAPIError) bool {
 	return false
 }
 
-// IsTransientChannelFailure 判断可切换的渠道侧故障是否属于偶发类（第 2 类）：
-// 非硬故障、非配置错误、非真 429/明确限流配额码、非流内数字 401-404/429 码、非排队超限（主要是 5xx、连接失败、流中断）。
-func IsTransientChannelFailure(err *types.NewAPIError) bool {
-	if !IsChannelSideFailure(err) || IsUpstreamRequestRejection(err) || IsUpstreamCongestionError(err) || IsHardChannelFailure(err) || types.IsChannelError(err) {
-		return false
-	}
-	if err.StatusCode == http.StatusTooManyRequests || hasExplicitRateLimitCode(err) {
-		return false
+// hasImmediateCooldownCode 判断错误码是否要求立即冷却（不走偶发计数）：
+// 含显式真限流/配额码、流内数字 401/402/403/404/429 码、或错误码本身归类为 rate_limit（如 rate_limit_error / rate_limit）。
+func hasImmediateCooldownCode(err *types.NewAPIError) bool {
+	if hasExplicitRateLimitCode(err) {
+		return true
 	}
 	oai := err.ToOpenAIError()
 	for _, code := range []string{
@@ -129,10 +126,25 @@ func IsTransientChannelFailure(err *types.NewAPIError) bool {
 	} {
 		switch code {
 		case "401", "402", "403", "404", "429":
-			return false
+			return true
+		}
+		if classifyChannelSoftCooldownError(0, code) == "rate_limit" {
+			return true
 		}
 	}
-	return classifyChannelSoftCooldownError(err.StatusCode, oai.Type) != "rate_limit"
+	return false
+}
+
+// IsTransientChannelFailure 判断可切换的渠道侧故障是否属于偶发类（第 2 类）：
+// 非硬故障、非配置错误、非真 429/明确限流配额码、非流内数字 401-404/429 码、非排队超限（主要是 5xx、连接失败、流中断）。
+func IsTransientChannelFailure(err *types.NewAPIError) bool {
+	if !IsChannelSideFailure(err) || IsUpstreamRequestRejection(err) || IsUpstreamCongestionError(err) || IsHardChannelFailure(err) || types.IsChannelError(err) {
+		return false
+	}
+	if err.StatusCode == http.StatusTooManyRequests || hasImmediateCooldownCode(err) {
+		return false
+	}
+	return classifyChannelSoftCooldownError(err.StatusCode, err.ToOpenAIError().Type) != "rate_limit"
 }
 
 var aliyunDataInspectionMessagePattern = regexp.MustCompile(`^(input|output)( [a-z]+)? data may contain inappropriate content`)
@@ -198,8 +210,8 @@ func IsChannelSideFailure(err *types.NewAPIError) bool {
 	if containsAnyModelHealthFragment(text, requestSpecificFailureFragments) {
 		return false
 	}
-	// 渠道鉴权失败、没开通该模型：有的上游用 400 回，也是渠道的问题。
-	if hasHardChannelMarker(errType, errCode) {
+	// 渠道鉴权失败、没开通该模型或明确限流/数字码：有的上游用 400 或 invalid_request_error 包裹，仍算渠道问题。
+	if hasHardChannelMarker(errType, errCode) || hasImmediateCooldownCode(err) {
 		return true
 	}
 	switch err.StatusCode {

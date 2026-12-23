@@ -167,8 +167,8 @@ func relayAttemptLimit(c *gin.Context, relayFormat types.RelayFormat) int {
 // 1. 排队超限（gateway_concurrency_limit / gateway_queue_full）：不冷却渠道、不计次；
 // 2. 偶发故障（非硬故障/配置错误/真 429/流内数字 401-404、429 码/明确限流码/排队，含已写出内容后的偶发断流）：首次记计数，>=3 秒持续失败才冷却；
 // 3. 其余（真 429、明确限流码、流内数字 401-404/429 码、鉴权/欠费/配置错误、试探或冷却期内失败）：照旧立即冷却。
-// 第 1、2 类未冷却渠道时，清当前对话原粘性：未写出内容记为未冷却降级候选（备用成功后按备用成功时刻 + 冷却时长写降级绑定），
-// 已写出内容则在当前对话亲和键写入避让标记（下一轮避开原渠道，冷却了的不写）。
+// 第 1、2 类未冷却渠道时：未写出内容清原粘性并记为未冷却降级候选（备用成功后写降级绑定）；
+// 已写出内容则直接用避让标记原子覆盖亲和绑定（写失败或未写入时回退为删除绑定，冷却了的不写避让）。
 func recordChannelSoftCooldownForRelay(c *gin.Context, relayFormat types.RelayFormat, relayInfo *relaycommon.RelayInfo, channelID int, modelName string, newAPIError *types.NewAPIError) int {
 	if !softFailureCooldownEnabledForRelay(c, relayFormat) {
 		return 0
@@ -215,11 +215,10 @@ func recordChannelSoftCooldownForRelay(c *gin.Context, relayFormat types.RelayFo
 		}
 		strikes = service.RecordChannelFailureCooldown(c, channelID, modelName, newAPIError.StatusCode, errorClass)
 	}
-	if service.DeleteCurrentChannelAffinityBinding(c) {
+	if uncooledReason != "" && relayOutputCommitted(c) && service.AvoidChannelForCurrentConversation(c, channelID) {
 		service.RecordAffinityClearedForLog(c)
-	}
-	if uncooledReason != "" && relayOutputCommitted(c) {
-		service.AvoidChannelForCurrentConversation(c, channelID)
+	} else if service.DeleteCurrentChannelAffinityBinding(c) {
+		service.RecordAffinityClearedForLog(c)
 	}
 	return strikes
 }

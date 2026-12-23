@@ -44,14 +44,19 @@ func TestAffinityValueEncodingKeepsLegacyValues(t *testing.T) {
 	assert.False(t, avoid)
 	assert.Equal(t, 228, encodeAffinityValue(228, time.Time{}))
 
-	// 避让标记编解码与边界：值为降级编码减去 affinityAvoidOffset，大渠道 ID 不编码。
+	// 避让标记编解码与边界：值为 -(渠道 ID + 期限 Unix 秒 × 系数)，大渠道 ID 不编码。
 	avoidEncoded, ok := encodeAffinityAvoidValue(228, at)
 	require.True(t, ok)
-	assert.Equal(t, encoded-affinityAvoidOffset, avoidEncoded)
+	assert.Equal(t, -(228 + int(at.Unix())*affinityDeadlineFactor), avoidEncoded)
 	id, deadline, avoid = decodeAffinityValue(avoidEncoded)
 	assert.Equal(t, 228, id)
-	assert.True(t, deadline.Equal(at))
+	assert.True(t, deadline.Equal(time.Unix(at.Unix(), 0)))
 	assert.True(t, avoid)
+	// 兼容旧版本：用旧解码公式（v%factor 与 UnixMilli(v/factor)）解出来的期限早于现在（1970 年初），旧实例会当无绑定处理。
+	legacyV := -avoidEncoded
+	assert.Equal(t, 228, legacyV%affinityDeadlineFactor)
+	legacyDeadline := time.UnixMilli(int64(legacyV / affinityDeadlineFactor))
+	assert.True(t, legacyDeadline.Before(time.Now()), "旧解码公式解出的期限必须早于现在，实际=%v", legacyDeadline)
 	_, ok = encodeAffinityAvoidValue(affinityDeadlineFactor, at)
 	assert.False(t, ok, "渠道 ID >= affinityDeadlineFactor 不写避让标记")
 	_, ok = encodeAffinityAvoidValue(228, time.Time{})
@@ -431,13 +436,13 @@ func TestAffinityAvoidMarkerReadExpireAndCompareAndSet(t *testing.T) {
 			withAffinityPriorities(t, map[int]int64{primary: 100, backup: 90})
 			session := fmt.Sprintf("s-avoid-%s-%d", backend, time.Now().UnixNano())
 
-			// 1. 无亲和键、大渠道 ID、缓存已熔断均不写。
+			// 1. 无亲和键、大渠道 ID、缓存已熔断均不写且返回 false。
 			noKeyCtx, _ := gin.CreateTestContext(nil)
-			AvoidChannelForCurrentConversation(noKeyCtx, primary)
+			assert.False(t, AvoidChannelForCurrentConversation(noKeyCtx, primary))
 
 			bigIDCtx := newTworkSessionAffinityContext("/v1/responses", modelName, session+"-big")
 			_, _ = GetPreferredChannelByAffinity(bigIDCtx, modelName, "default")
-			AvoidChannelForCurrentConversation(bigIDCtx, affinityDeadlineFactor)
+			assert.False(t, AvoidChannelForCurrentConversation(bigIDCtx, affinityDeadlineFactor))
 			_, found := GetPreferredChannelByAffinity(newTworkSessionAffinityContext("/v1/responses", modelName, session+"-big"), modelName, "default")
 			assert.False(t, found)
 
@@ -447,7 +452,7 @@ func TestAffinityAvoidMarkerReadExpireAndCompareAndSet(t *testing.T) {
 			if hook != nil {
 				hook.take()
 			}
-			AvoidChannelForCurrentConversation(circuitCtx, primary)
+			assert.False(t, AvoidChannelForCurrentConversation(circuitCtx, primary))
 			if hook != nil {
 				assert.Empty(t, hook.take(), "缓存已熔断时不得再写避让标记到 Redis")
 			}
@@ -456,7 +461,7 @@ func TestAffinityAvoidMarkerReadExpireAndCompareAndSet(t *testing.T) {
 			writer := newTworkSessionAffinityContext("/v1/responses", modelName, session)
 			_, _ = GetPreferredChannelByAffinity(writer, modelName, "default")
 			t.Cleanup(func() { ClearCurrentChannelAffinityCache(writer) })
-			AvoidChannelForCurrentConversation(writer, primary)
+			assert.True(t, AvoidChannelForCurrentConversation(writer, primary))
 
 			reader := newTworkSessionAffinityContext("/v1/responses", modelName, session)
 			id, found := GetPreferredChannelByAffinity(reader, modelName, "default")
@@ -470,7 +475,7 @@ func TestAffinityAvoidMarkerReadExpireAndCompareAndSet(t *testing.T) {
 			decodedID, decodedDeadline, decodedAvoid := decodeAffinityValue(snap.RawValue)
 			assert.Equal(t, primary, decodedID)
 			assert.True(t, decodedAvoid)
-			assert.Equal(t, now.Add(60*time.Second).UnixMilli(), decodedDeadline.UnixMilli())
+			assert.Equal(t, now.Add(60*time.Second).Unix(), decodedDeadline.Unix())
 
 			// 3. 并发写回主渠道时，基于避让快照的降级比较写入不得覆盖主渠道。
 			RecordAffinityUncooledFallbackCandidate(reader, primary, modelName)

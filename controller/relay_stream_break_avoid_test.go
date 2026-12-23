@@ -2,11 +2,13 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/bytedance/gopkg/util/gopool"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -329,6 +332,24 @@ func TestStreamErrorAfterOutputNonTransientCoolsImmediately(t *testing.T) {
 			},
 		},
 		{
+			name:         "chat_invalid_request_code_429",
+			protocol:     "chat",
+			writePartial: writeSSE(chatPartial + `data: {"error":{"type":"invalid_request_error","code":429,"message":"rate limit wrapped as invalid_request"}}` + "\n\n"),
+			writeOK:      writeOpenAIChatOK,
+			send: func(env *cooldownPolicyEnv, session string, stream bool) *httptest.ResponseRecorder {
+				return env.sendChat(session, stream)
+			},
+		},
+		{
+			name:         "chat_invalid_request_rate_limit_exceeded",
+			protocol:     "chat",
+			writePartial: writeSSE(chatPartial + `data: {"error":{"type":"invalid_request_error","code":"rate_limit_exceeded","message":"rate limit exceeded wrapped as invalid_request"}}` + "\n\n"),
+			writeOK:      writeOpenAIChatOK,
+			send: func(env *cooldownPolicyEnv, session string, stream bool) *httptest.ResponseRecorder {
+				return env.sendChat(session, stream)
+			},
+		},
+		{
 			name:         "responses_rate_limit_exceeded",
 			protocol:     "responses",
 			setup:        func(env *cooldownPolicyEnv) { env.enableTworkResponses() },
@@ -540,6 +561,95 @@ func TestStreamBreakRedisOutageFallsBackWithoutHanging(t *testing.T) {
 		assert.Equal(t, true, sc["cache_degraded"])
 		assert.NotEqual(t, "transient", sc["reason_class"])
 	})
+}
+
+// failAvoidMarkerWriteHook 仅拦截写避让标记（亲和键写负值）的 Redis SET 命令并注入错误。
+type failAvoidMarkerWriteHook struct {
+	enabled atomic.Bool
+	failed  atomic.Int32
+}
+
+func (h *failAvoidMarkerWriteHook) BeforeProcess(ctx context.Context, cmd redis.Cmder) (context.Context, error) {
+	if h.enabled.Load() && strings.EqualFold(cmd.Name(), "set") && len(cmd.Args()) >= 3 {
+		key, _ := cmd.Args()[1].(string)
+		val, _ := cmd.Args()[2].(string)
+		if strings.Contains(key, "new-api:channel_affinity:v1:") && strings.HasPrefix(val, "-") {
+			h.failed.Add(1)
+			return ctx, errors.New("injected avoid marker write error")
+		}
+	}
+	return ctx, nil
+}
+func (h *failAvoidMarkerWriteHook) AfterProcess(context.Context, redis.Cmder) error { return nil }
+func (h *failAvoidMarkerWriteHook) BeforeProcessPipeline(ctx context.Context, _ []redis.Cmder) (context.Context, error) {
+	return ctx, nil
+}
+func (h *failAvoidMarkerWriteHook) AfterProcessPipeline(context.Context, []redis.Cmder) error {
+	return nil
+}
+
+// 仅在写避让标记这一步 Redis 报错：不报错、不卡住、回退为删除绑定、渠道不冷却。
+func TestStreamBreakRedisAvoidWriteFailureFallsBackToDeleteBinding(t *testing.T) {
+	env := newCooldownPolicyEnv(t, "stream-avoid-write-err", 2, 5, false)
+	mr, _ := useMiniRedisForCooldownPolicyTest(t)
+	failHook := &failAvoidMarkerWriteHook{}
+	common.RDB.AddHook(failHook)
+
+	// 先建立 conv-avoid-err 在主渠道上的亲和绑定，并定位 Redis 中的亲和键。
+	require.Equal(t, http.StatusOK, env.sendChat("conv-avoid-err", false).Code)
+	require.Equal(t, []string{"primary"}, env.takeHits())
+	var affinityKey string
+	for _, k := range mr.Keys() {
+		if strings.HasPrefix(k, "new-api:channel_affinity:v1:") {
+			affinityKey = k
+			break
+		}
+	}
+	require.NotEmpty(t, affinityKey, "应已写入亲和绑定键")
+	valBefore, err := mr.Get(affinityKey)
+	require.NoError(t, err)
+	assert.Equal(t, fmt.Sprint(env.channels[0].Id), valBefore)
+
+	// 开启 hook，仅让写避让标记的 SET 失败，触发单次偶发断流。
+	failHook.enabled.Store(true)
+	env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n"+
+			"data: {\"error\":{\"message\":\"upstream dropped\",\"type\":\"server_error\"}}\n\n")
+	})
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- env.sendChat("conv-avoid-err", true)
+	}()
+	select {
+	case w := <-done:
+		assert.Contains(t, w.Body.String(), "写了一半")
+		assert.Contains(t, w.Body.String(), "upstream dropped")
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "写避让标记失败时请求卡住")
+	}
+	failHook.enabled.Store(false)
+
+	assert.Equal(t, int32(1), failHook.failed.Load(), "应命中一次写避让标记失败")
+	assert.False(t, mr.Exists(affinityKey), "写避让标记失败后必须回退为删除原亲和绑定")
+	_, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
+	assert.False(t, cooling, "仅写避让标记失败不得冷却全局渠道")
+
+	adminInfo, _ := env.lastLogSnapshot()
+	sc, ok := adminInfo["soft_cooldown"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, false, sc["applied"])
+	assert.Equal(t, "transient", sc["reason_class"])
+	assert.Equal(t, true, sc["affinity_cleared"])
+
+	// 下一轮主渠道恢复健康后正常走主渠道，无卡死无报错。
+	env.setPrimary(nil)
+	env.takeHits()
+	wNext := env.sendChat("conv-avoid-err", false)
+	require.Equal(t, http.StatusOK, wNext.Code)
+	assert.Equal(t, []string{"primary"}, env.takeHits())
 }
 
 // ⑧ 结算：断流一次只记一条消费，用量与改前一致。

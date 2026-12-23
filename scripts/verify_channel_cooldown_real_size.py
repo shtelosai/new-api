@@ -1697,31 +1697,64 @@ def run_suite(
             t_last_fallback_done = None
             for proto, model_name, pri, bak, drop_mode in proto_specs:
                 # 预热粘性
-                send_stream_request(cluster, upstream, factory, proto, f"sess-e-{proto}", next_nonce(f"e_init_{proto}"), "0.5MB", 225)
-                send_stream_request(cluster, upstream, factory, proto, f"sess-e-{proto}-other", next_nonce(f"e_oinit_{proto}"), "0.5MB", 225)
+                r_init = send_stream_request(cluster, upstream, factory, proto, f"sess-e-{proto}", next_nonce(f"e_init_{proto}"), "0.5MB", 225)
+                r_oinit = send_stream_request(cluster, upstream, factory, proto, f"sess-e-{proto}-other", next_nonce(f"e_oinit_{proto}"), "0.5MB", 225)
                 logs_before = len(cluster.query_logs(2, model_name))
 
                 n_drop = next_nonce(f"e_drop_{proto}")
                 upstream.set_request_rule(n_drop, pri, drop_mode)
                 r_drop = send_stream_request(cluster, upstream, factory, proto, f"sess-e-{proto}", n_drop, "0.5MB", 225, expect_complete=False)
-                # 等待日志落库（给 1.5 秒观察是否按实际用量写入 consume log）
-                time.sleep(1.5)
-                drop_consume_logs = cluster.query_logs(2, model_name)[logs_before:]
 
-                # 下一轮：同一对话走备用（降级绑定从备用成功起 60 秒）；另一对话仍走主渠道（无渠道冷却，且该成功会抵消观测计数）
+                # 断流后立即续发，不先 sleep：同一对话走备用（降级绑定从备用成功起 60 秒）；另一对话仍走主渠道（无渠道冷却，且该成功会抵消观测计数）
                 r_next_same = send_stream_request(cluster, upstream, factory, proto, f"sess-e-{proto}", next_nonce(f"e_next_{proto}"), "0.5MB", 225)
                 t_last_fallback_done = time.monotonic()
                 r_next_other = send_stream_request(cluster, upstream, factory, proto, f"sess-e-{proto}-other", next_nonce(f"e_onext_{proto}"), "0.5MB", 225)
 
+                # 消费日志在续发之后再轮询核对，按请求号（回退按渠道排除续发请求号）区分断流那条
+                required_req_ids = {r_next_same.get("request_id", ""), r_next_other.get("request_id", "")} - {""}
+                if proto != "claude" and r_drop.get("request_id"):
+                    required_req_ids.add(r_drop["request_id"])
+                log_deadline = time.monotonic() + 10.0
+                while time.monotonic() < log_deadline:
+                    all_logs = cluster.query_logs(2, model_name)
+                    seen_ids = {row[7] for row in all_logs if len(row) > 7 and row[7]}
+                    if required_req_ids and required_req_ids.issubset(seen_ids):
+                        break
+                    if not required_req_ids and len(all_logs) >= logs_before + (2 if proto == "claude" else 3):
+                        break
+                    time.sleep(0.1)
+                if proto == "claude":
+                    # 给极短额外窗口，确保若发生异步结算或重复结算也能被观测到
+                    time.sleep(0.3)
+                all_logs = cluster.query_logs(2, model_name)
+                drop_req_id = r_drop.get("request_id", "")
+                if drop_req_id:
+                    drop_consume_logs = [row for row in all_logs if len(row) > 7 and row[7] == drop_req_id]
+                else:
+                    other_req_ids = {r_next_same.get("request_id", ""), r_next_other.get("request_id", "")} - {""}
+                    drop_consume_logs = [
+                        row for row in all_logs[logs_before:]
+                        if row[1] == pri and (len(row) <= 7 or row[7] not in other_req_ids)
+                    ]
+
                 e_data[proto] = {
                     "drop_mode": drop_mode,
+                    "init_ok": (
+                        r_init["status"] == 200 and r_init["integrity_ok"]
+                        and r_oinit["status"] == 200 and r_oinit["integrity_ok"]
+                    ),
+                    "drop_request_id": drop_req_id,
                     "drop_calls": r_drop["calls"],
                     "drop_text_chunks_received": r_drop["text_chunks_received"],
                     "drop_error_events_count": len(r_drop["error_events"]),
                     "drop_consume_logs_count": len(drop_consume_logs),
                     "drop_consume_logs": [row[1:6] for row in drop_consume_logs],
                     "next_same_calls": r_next_same["calls"],
+                    "next_same_status": r_next_same["status"],
+                    "next_same_integrity_ok": r_next_same["integrity_ok"],
                     "next_other_calls": r_next_other["calls"],
+                    "next_other_status": r_next_other["status"],
+                    "next_other_integrity_ok": r_next_other["integrity_ok"],
                     "primary": pri,
                     "backup": bak,
                 }
@@ -1738,28 +1771,42 @@ def run_suite(
                     r_rec = send_stream_request(cluster, upstream, factory, proto, f"sess-e-{proto}", next_nonce(f"e_rec_{proto}"), "0.5MB", 225)
                     r_rec2 = send_stream_request(cluster, upstream, factory, proto, f"sess-e-{proto}-other", next_nonce(f"e_rec2_{proto}"), "0.5MB", 225)
                     d["after_60s_calls"] = [r_rec["calls"], r_rec2["calls"]]
-                    recovered = r_rec["calls"] == [pri] and r_rec2["calls"] == [pri]
+                    d["after_60s_statuses"] = [r_rec["status"], r_rec2["status"]]
+                    d["after_60s_integrity_ok"] = [r_rec["integrity_ok"], r_rec2["integrity_ok"]]
+                    recovered = (
+                        r_rec["calls"] == [pri] and r_rec["status"] == 200 and r_rec["integrity_ok"]
+                        and r_rec2["calls"] == [pri] and r_rec2["status"] == 200 and r_rec2["integrity_ok"]
+                    )
                 else:
                     d["after_60s_calls"] = None
+                    d["after_60s_statuses"] = None
+                    d["after_60s_integrity_ok"] = None
                     recovered = None
 
                 no_retry = d["drop_calls"] == [pri]
                 got_partial = d["drop_text_chunks_received"] > 0
                 billed_once = d["drop_consume_logs_count"] == 1 and d["drop_consume_logs"][0][0] == pri and d["drop_consume_logs"][0][2] > 0
-                same_went_backup = d["next_same_calls"] == [bak]
-                other_stayed_primary = d["next_other_calls"] == [pri]
+                same_went_backup = d["next_same_calls"] == [bak] and d["next_same_status"] == 200 and d["next_same_integrity_ok"]
+                other_stayed_primary = d["next_other_calls"] == [pri] and d["next_other_status"] == 200 and d["next_other_integrity_ok"]
                 d["billed_once"] = billed_once
                 d["known_issue"] = None
 
                 if proto == "claude":
-                    # Claude 报错不结算属已知旧问题：保留 billed_once 检查与诊断记录，不计入 passed。
-                    d["passed"] = (no_retry and got_partial and same_went_backup and other_stayed_primary and recovered) if assert_mode else None
-                    if not billed_once:
-                        issue_msg = f"Claude 已输出正文后流内报错断流未按实际用量写入消费日志（consume_logs={d['drop_consume_logs_count']}；已知旧问题，不计入 passed）"
+                    # Claude 断流结算次数断言不超过 1：0 次仍记 known_issue，1 次须渠道与额度正确，>=2 次算失败。
+                    claude_billing_ok = (d["drop_consume_logs_count"] == 0) or billed_once
+                    d["passed"] = (d["init_ok"] and no_retry and got_partial and claude_billing_ok and same_went_backup and other_stayed_primary and recovered) if assert_mode else None
+                    if d["drop_consume_logs_count"] == 0:
+                        issue_msg = "Claude 已输出正文后流内报错断流未按实际用量写入消费日志（consume_logs=0；已知旧问题，不计入 passed）"
                         d["known_issue"] = issue_msg
                         known_issues.append({"scenario": "E (claude)", "issue": issue_msg, "evidence": dict(d)})
+                    elif assert_mode and not claude_billing_ok:
+                        product_findings.append({
+                            "scenario": "E (claude)",
+                            "issue": f"Claude 断流结算异常（consume_logs={d['drop_consume_logs_count']}，不得超过 1）",
+                            "evidence": dict(d),
+                        })
                 else:
-                    d["passed"] = (no_retry and got_partial and billed_once and same_went_backup and other_stayed_primary and recovered) if assert_mode else None
+                    d["passed"] = (d["init_ok"] and no_retry and got_partial and billed_once and same_went_backup and other_stayed_primary and recovered) if assert_mode else None
                     if assert_mode and not billed_once:
                         product_findings.append({
                             "scenario": f"E ({proto})",
@@ -2108,8 +2155,11 @@ def run_suite(
             # --- I2：断流与成功交错多次 -> 不冷却、别的对话不被换走 ---
             upstream.reset_modes()
             rcli.cmd("FLUSHDB")
+            i2_init_ok = True
             for proto, _, pri, _, _ in i_proto_specs:
-                send_stream_request(cluster, upstream, factory, proto, f"sess-i2-{proto}-other", next_nonce(f"i2_init_{proto}"), "0.5MB", 225)
+                r_init = send_stream_request(cluster, upstream, factory, proto, f"sess-i2-{proto}-other", next_nonce(f"i2_init_{proto}"), "0.5MB", 225)
+                if r_init["status"] != 200 or not r_init["integrity_ok"]:
+                    i2_init_ok = False
             i2_rounds = {p: [] for p, *_ in i_proto_specs}
             for rnd in range(4):
                 for proto, _, pri, _, drop_mode in i_proto_specs:
@@ -2133,7 +2183,8 @@ def run_suite(
                 if item["other_calls"] != [pri]
             )
             i2_ok = (
-                i2_other_displaced == 0
+                i2_init_ok
+                and i2_other_displaced == 0
                 and all(
                     item["drop_calls"] == [pri] and item["drop_partial"] and item["other_ok"]
                     for proto, _, pri, _, _ in i_proto_specs
@@ -2151,9 +2202,11 @@ def run_suite(
             # --- I3：客户端读到一半主动断开 3 次（间隔 >3s）-> 不冷却、同一对话下一轮仍走主渠道 ---
             upstream.reset_modes()
             rcli.cmd("FLUSHDB")
+            i3_init_ok = {}
             for proto, _, pri, _, _ in i_proto_specs:
-                send_stream_request(cluster, upstream, factory, proto, f"sess-i3-{proto}-same", next_nonce(f"i3_init_{proto}"), "0.5MB", 225)
-                send_stream_request(cluster, upstream, factory, proto, f"sess-i3-{proto}-other", next_nonce(f"i3_oinit_{proto}"), "0.5MB", 225)
+                r1 = send_stream_request(cluster, upstream, factory, proto, f"sess-i3-{proto}-same", next_nonce(f"i3_init_{proto}"), "0.5MB", 225)
+                r2 = send_stream_request(cluster, upstream, factory, proto, f"sess-i3-{proto}-other", next_nonce(f"i3_oinit_{proto}"), "0.5MB", 225)
+                i3_init_ok[proto] = r1["status"] == 200 and r1["integrity_ok"] and r2["status"] == 200 and r2["integrity_ok"]
             i3_aborts = {p: [] for p, *_ in i_proto_specs}
             for rnd in range(3):
                 for proto, _, pri, _, _ in i_proto_specs:
@@ -2181,7 +2234,8 @@ def run_suite(
                     "next_other_calls": r_other["calls"],
                     "next_other_ok": r_other["status"] == 200 and r_other["integrity_ok"],
                     "passed": (
-                        all(a["calls"] == [pri] and a["aborted_by_client"] and a["text_chunks_received"] >= 5 for a in i3_aborts[proto])
+                        i3_init_ok[proto]
+                        and all(a["calls"] == [pri] and a["aborted_by_client"] and a["text_chunks_received"] >= 5 for a in i3_aborts[proto])
                         and r_same["calls"] == [pri] and r_same["status"] == 200 and r_same["integrity_ok"]
                         and r_other["calls"] == [pri] and r_other["status"] == 200 and r_other["integrity_ok"]
                     ) if assert_mode else None,
@@ -2199,7 +2253,7 @@ def run_suite(
             i4_protos = {}
             for proto, _, pri, baks, _ in i_proto_specs:
                 bak = baks[0]
-                send_stream_request(cluster, upstream, factory, proto, f"sess-i4-{proto}-other", next_nonce(f"i4_init_{proto}"), "0.5MB", 225)
+                r_init = send_stream_request(cluster, upstream, factory, proto, f"sess-i4-{proto}-other", next_nonce(f"i4_init_{proto}"), "0.5MB", 225)
                 n_rl = next_nonce(f"i4_rl_{proto}")
                 upstream.set_request_rule(n_rl, pri, "half_drop_rate_limit")
                 r_rl = send_stream_request(cluster, upstream, factory, proto, f"sess-i4-{proto}-rl", n_rl, "0.5MB", 225, expect_complete=False)
@@ -2210,7 +2264,8 @@ def run_suite(
                     "next_other_calls": r_other["calls"],
                     "next_other_ok": r_other["status"] == 200 and r_other["integrity_ok"],
                     "passed": (
-                        r_rl["calls"] == [pri]
+                        r_init["status"] == 200 and r_init["integrity_ok"]
+                        and r_rl["calls"] == [pri]
                         and r_rl["text_chunks_received"] > 0
                         and r_other["calls"] == [bak]
                         and r_other["status"] == 200 and r_other["integrity_ok"]
@@ -2228,7 +2283,7 @@ def run_suite(
             rcli.cmd("FLUSHDB")
             i5_protos = {}
             for proto, _, pri, baks, drop_mode in i_proto_specs:
-                send_stream_request(cluster, upstream, factory, proto, f"sess-i5-{proto}-same", next_nonce(f"i5_init_{proto}"), "0.5MB", 225)
+                r_init = send_stream_request(cluster, upstream, factory, proto, f"sess-i5-{proto}-same", next_nonce(f"i5_init_{proto}"), "0.5MB", 225)
                 # 让全部备用渠道返回真 429 进入冷却（主渠道仅返 queue_full_429 不冷却、不计次）
                 for b in baks:
                     upstream.set_channel_mode(b, "true_429")
@@ -2251,7 +2306,8 @@ def run_suite(
                     "next_same_status": r_next["status"],
                     "next_same_integrity_ok": r_next["integrity_ok"],
                     "passed": (
-                        all(b in r_cool_b["calls"] for b in baks)
+                        r_init["status"] == 200 and r_init["integrity_ok"]
+                        and all(b in r_cool_b["calls"] for b in baks)
                         and r_drop["calls"] == [pri]
                         and r_drop["text_chunks_received"] > 0
                         and r_next["calls"] == [pri]
@@ -2269,8 +2325,10 @@ def run_suite(
             # --- I1：每种接口反复断流（间隔 >3s、期间无成功）-> 整渠道冷却、别的对话走备用、合并同一次约 60s 恢复 ---
             upstream.reset_modes()
             rcli.cmd("FLUSHDB")
+            i1_init_ok = {}
             for proto, _, pri, _, _ in i_proto_specs:
-                send_stream_request(cluster, upstream, factory, proto, f"sess-i1-{proto}-other", next_nonce(f"i1_init_{proto}"), "0.5MB", 225)
+                r_init = send_stream_request(cluster, upstream, factory, proto, f"sess-i1-{proto}-other", next_nonce(f"i1_init_{proto}"), "0.5MB", 225)
+                i1_init_ok[proto] = r_init["status"] == 200 and r_init["integrity_ok"]
             i1_d1 = {}
             for proto, _, pri, _, drop_mode in i_proto_specs:
                 n_d1 = next_nonce(f"i1_d1_{proto}")
@@ -2333,7 +2391,8 @@ def run_suite(
                     "after_60s_statuses": rec_statuses,
                     "after_60s_errors": rec_errors,
                     "passed": (
-                        i1_d1[proto]["calls"] == [pri] and i1_d1[proto]["text_chunks_received"] > 0
+                        i1_init_ok[proto]
+                        and i1_d1[proto]["calls"] == [pri] and i1_d1[proto]["text_chunks_received"] > 0
                         and i1_d2[proto]["calls"] == [pri] and i1_d2[proto]["text_chunks_received"] > 0
                         and r_o["calls"] == [bak] and r_o["status"] == 200 and r_o["integrity_ok"]
                         and r_n["calls"] == [bak] and r_n["status"] == 200 and r_n["integrity_ok"]
@@ -2350,7 +2409,9 @@ def run_suite(
             i_ok = i1_ok and i2_ok and i3_ok and i4_ok and i5_ok
             i_data["other_conv_displaced"] = i2_other_displaced
             i_data["i5_primary_fallback_ok"] = all(
-                i5_protos[p]["next_same_calls"] == [pri] and i5_protos[p]["next_same_status"] == 200
+                i5_protos[p]["next_same_calls"] == [pri]
+                and i5_protos[p]["next_same_status"] == 200
+                and i5_protos[p]["next_same_integrity_ok"]
                 for p, _, pri, _, _ in i_proto_specs
             )
             results["I"] = {
