@@ -578,14 +578,19 @@ func TestNormalAffinityBindingAllPaths(t *testing.T) {
 			assert.Equal(t, backup, id, "重试删绑后应能写入新渠道绑定")
 
 			// 2b. B 因上游拒绝这段对话删绑换备用，A 晚成功先写回主渠道 -> B 备用成功仍以自己为准，不留在拒绝它的渠道。
-			reqA := newTworkSessionAffinityContext("/v1/responses", modelName, sNew)
-			reqB := newTworkSessionAffinityContext("/v1/responses", modelName, sNew)
+			sReject := fmt.Sprintf("s-reject-%s-%d", backend, time.Now().UnixNano())
+			rejectSeed := newTworkSessionAffinityContext("/v1/responses", modelName, sReject)
+			_, _ = GetPreferredChannelByAffinity(rejectSeed, modelName, "default")
+			RecordChannelAffinity(rejectSeed, primary)
+			t.Cleanup(func() { ClearCurrentChannelAffinityCache(rejectSeed) })
+			reqA := newTworkSessionAffinityContext("/v1/responses", modelName, sReject)
+			reqB := newTworkSessionAffinityContext("/v1/responses", modelName, sReject)
 			_, _ = GetPreferredChannelByAffinity(reqA, modelName, "default")
 			_, _ = GetPreferredChannelByAffinity(reqB, modelName, "default")
 			require.True(t, DeleteCurrentChannelAffinityBinding(reqB))
 			RecordChannelAffinity(reqA, primary)
 			RecordChannelAffinity(reqB, backup)
-			id, found = GetPreferredChannelByAffinity(newTworkSessionAffinityContext("/v1/responses", modelName, sNew), modelName, "default")
+			id, found = GetPreferredChannelByAffinity(newTworkSessionAffinityContext("/v1/responses", modelName, sReject), modelName, "default")
 			require.True(t, found)
 			assert.Equal(t, backup, id)
 
