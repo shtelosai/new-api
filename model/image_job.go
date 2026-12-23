@@ -491,7 +491,7 @@ const (
 	// 只能先到先做，而上传参考图要排队；批量出图时多出来的留在本库，别人的新任务才不用等整批传完。
 	// 已拿到上游任务号的不算，上游生成再慢也不压低单个用户的吞吐。几个 worker 同时提交时可能略微超出，不影响正确性。
 	imageJobMaxSubmittingPerToken = 4
-	// 正常推进的任务几秒后就再查；排到比这更晚的是上一步报错、已退避的，不占名额，
+	// 正常推进的任务放手后几秒就再查；间隔比这更长的是上一步报错、已退避的，不占名额，
 	// 否则适配服务一旦丢了任务，查询一直报错，该用户就再也提交不了新图。
 	imageJobBackedOffSeconds = 10
 )
@@ -500,9 +500,9 @@ const (
 // 到期任务里先领手上在做最少的令牌，一个用户批量出图时不会占满全部 worker。
 func ClaimImageJob(ctx context.Context, owner string, now, seconds int64) (*ImageJob, error) {
 	unfinished := []string{"queued", "submitting", "running", "downloading", "settling", "unknown"}
-	// unknown 可能停留数天，不占名额。刚被领走、还没改状态的 queued 要算上。
+	// 刚被领走、还没改状态的 queued 要算上。unknown 可能停留数天，不占名额。
 	load := DB.Model(&ImageJob{}).
-		Select("token_id, SUM(CASE WHEN lease_until > ? THEN 1 ELSE 0 END) AS leased, SUM(CASE WHEN (status = ? AND lease_until > ?) OR (next_poll_at <= ? AND (status = ? OR (status = ? AND provider_task_id = ?))) THEN 1 ELSE 0 END) AS submitting", now, "queued", now, now+imageJobBackedOffSeconds, "submitting", "running", "").
+		Select("token_id, SUM(CASE WHEN lease_until > ? THEN 1 ELSE 0 END) AS leased, SUM(CASE WHEN (status = ? AND lease_until > ?) OR (next_poll_at - updated_at <= ? AND (status = ? OR (status = ? AND provider_task_id = ?))) THEN 1 ELSE 0 END) AS submitting", now, "queued", now, imageJobBackedOffSeconds, "submitting", "running", "").
 		Where("status IN ?", unfinished).
 		Group("token_id")
 	var jobs []ImageJob

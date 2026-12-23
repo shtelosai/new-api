@@ -221,7 +221,7 @@ func TestImageJobClaimReadsBackOnPrimaryUnderReadWriteSplitting(t *testing.T) {
 	require.NoError(t, UpdateImageJobLease(context.Background(), claimed, map[string]any{"next_poll_at": now + 3}), "领到的租约应能继续写入")
 
 	// 只读节点还停在任务刚创建时：名额按主库算，不会因为看不到已提交的任务而继续放行。
-	seedImageJobs(t, a.Id, "waiting", imageJobMaxSubmittingPerToken, ImageJob{Status: "running", CreatedAt: now, NextPollAt: now + 3})
+	seedImageJobs(t, a.Id, "waiting", imageJobMaxSubmittingPerToken, ImageJob{Status: "running", CreatedAt: now, UpdatedAt: now, NextPollAt: now + 3})
 	seedImageJobs(t, a.Id, "queued", 1, ImageJob{Status: "queued", CreatedAt: now})
 	claimed, err = ClaimImageJob(context.Background(), "worker-y", now, 60)
 	require.NoError(t, err)
@@ -612,7 +612,7 @@ func TestImageJobClaimHoldsBackQueuedTasksBeyondTheTokenLimit(t *testing.T) {
 	}
 	// 上游正在生成的再多也不占名额。
 	seedImageJobs(t, a.Id, "generating", 30, ImageJob{Status: "running", ProviderTaskID: "up", CreatedAt: now - 900, NextPollAt: now + 60})
-	waiting := seedImageJobs(t, a.Id, "waiting", imageJobMaxSubmittingPerToken, ImageJob{Status: "running", CreatedAt: now - 800, NextPollAt: now + 3})
+	waiting := seedImageJobs(t, a.Id, "waiting", imageJobMaxSubmittingPerToken, ImageJob{Status: "running", CreatedAt: now - 800, UpdatedAt: now, NextPollAt: now + 3})
 	queued := seedImageJobs(t, a.Id, "queued", 3, ImageJob{Status: "queued", CreatedAt: now - 600})
 	assert.Empty(t, claim(), "到上限后不再提交新图")
 
@@ -633,7 +633,7 @@ func TestImageJobClaimHoldsBackQueuedTasksBeyondTheTokenLimit(t *testing.T) {
 	set(waiting[2], map[string]any{"status": "unknown"})
 	assert.Contains(t, queued, claim())
 	assert.Empty(t, claim())
-	set(waiting[3], map[string]any{"next_poll_at": now + 30})
+	set(waiting[3], map[string]any{"updated_at": now - 29, "next_poll_at": now + 1})
 	assert.Contains(t, queued, claim())
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -151,4 +152,9 @@ func TestOpenAIImagesCompletesThroughAsyncManager(t *testing.T) {
 	assert.Equal(t, "1024x1024", task.ActualSize)
 	assert.Equal(t, 1, task.ImageCount)
 	assert.Equal(t, int32(1), calls.Load())
+	_, held := provider.InlineResult("job-1")
+	assert.False(t, held, "图片已落盘，不再占内存")
+	stored, err := os.ReadFile(filepath.Join(config.DataDir, "results", task.Key))
+	require.NoError(t, err)
+	assert.Equal(t, picture, stored)
 }

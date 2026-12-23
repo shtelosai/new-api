@@ -579,7 +579,13 @@ func (m *AsyncManager) advance(ctx context.Context, task *asyncTask) error {
 		task.Status = "succeeded"
 		task.ErrorCode = ""
 		task.Retryable = false
-		return m.save(task)
+		if err = m.save(task); err != nil {
+			return err
+		}
+		if inline, ok := route.AsyncProvider.(inlineResultProvider); ok {
+			inline.ReleaseInlineResult(task.ProviderTaskID)
+		}
+		return nil
 	}
 	return nil
 }

@@ -25,6 +25,7 @@ var openAIImagesModelPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,47}$`)
 // inlineResultProvider 由同步返回图片的上游实现：结果在内存里，不经过下载地址。
 type inlineResultProvider interface {
 	InlineResult(id string) ([]byte, bool)
+	ReleaseInlineResult(id string)
 }
 
 type openAIImagesJob struct {
@@ -199,6 +200,13 @@ func (p *OpenAIImages) InlineResult(id string) ([]byte, bool) {
 		return nil, false
 	}
 	return job.picture, true
+}
+
+// ReleaseInlineResult 在图片落盘后调用；一批图都留到过期会占满内存。
+func (p *OpenAIImages) ReleaseInlineResult(id string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.jobs, id)
 }
 
 func openAIImagesRetryable(status int) bool {
