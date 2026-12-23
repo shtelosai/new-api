@@ -290,6 +290,8 @@ type affinityBindingWrite struct {
 	Expect       int
 	// KeepUnseenTemporary 普通绑定用：只有当前值是本请求没看到过的临时绑定（避让标记或降级绑定，均为负数）才不写，其余照写。
 	KeepUnseenTemporary bool
+	// Renewal 首次绑定或续期（本请求没换过渠道）：绑定已被并发请求换成别的值就不写；键已到期或被删仍可重新写。
+	Renewal bool
 }
 
 // markAffinityBindingDeleted 本请求删掉了当前键的绑定（如亲和渠道在冷却），之后的降级写入按「没有绑定」做比较。
@@ -311,7 +313,9 @@ func expectedAffinityBinding(c *gin.Context, cacheKey string) (absent bool, raw 
 }
 
 // affinityBindingValue 写绑定前决定写什么、写多久；write=false 表示这次不写（不删现有绑定，免得误删并发请求刚写的新绑定）。
-// 普通绑定照常覆盖，只是不盖掉本请求没看到过的避让标记或降级绑定：较早开始的请求晚成功不能让避让提前结束。
+// 普通绑定分两种，保证较早开始的请求晚成功不会让避让提前结束：
+//   - 首次绑定或续期（本请求没换过渠道）：绑定已被并发请求换掉就不写；
+//   - 本请求换过渠道：照常覆盖，只是不盖掉本请求没看到过的避让标记或降级绑定。
 func affinityBindingValue(c *gin.Context, cacheKey string, boundChannelID int, fullTTL time.Duration) (affinityBindingWrite, bool) {
 	plain := affinityBindingWrite{Value: boundChannelID, TTL: fullTTL}
 	if c == nil || boundChannelID <= 0 || boundChannelID >= affinityDeadlineFactor || !operation_setting.IsSoftFailureCooldownEnabled() {
@@ -327,7 +331,8 @@ func affinityBindingValue(c *gin.Context, cacheKey string, boundChannelID int, f
 	}
 	absent, raw := expectedAffinityBinding(c, cacheKey)
 	if !fallback {
-		return affinityBindingWrite{Value: boundChannelID, TTL: fullTTL, KeepUnseenTemporary: true, ExpectAbsent: absent, Expect: raw}, true
+		renewal := !c.GetBool(ginKeyAffinityBindingDeleted) && (absent || raw == boundChannelID)
+		return affinityBindingWrite{Value: boundChannelID, TTL: fullTTL, KeepUnseenTemporary: true, Renewal: renewal, ExpectAbsent: absent, Expect: raw}, true
 	}
 	deadline = time.UnixMilli(deadline.UnixMilli()) // 绑定值存到毫秒，读写两边按同一个期限判断
 	remaining := deadline.Sub(now)
@@ -350,9 +355,9 @@ if (ARGV[1] == '' and not current) or (ARGV[1] ~= '' and current == ARGV[1]) the
 end
 return 0`
 
-// 普通绑定写入：当前值是本请求没看到过的临时绑定（负数且不等于 ARGV[1]）才跳过，其余直接覆盖。
+// 普通绑定写入：当前值不是本请求看到的（ARGV[1]），且本次是首次绑定或续期（ARGV[4]=='1'）或当前值是临时绑定（负数）时跳过，其余直接覆盖。
 const setAffinityKeepingTemporaryScript = `local current = redis.call('GET', KEYS[1])
-if current and string.sub(current, 1, 1) == '-' and current ~= ARGV[1] then
+if current and current ~= ARGV[1] and (ARGV[4] == '1' or string.sub(current, 1, 1) == '-') then
   return 0
 end
 redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
@@ -395,8 +400,12 @@ func writeAffinityBinding(cacheKey string, w affinityBindingWrite) (bool, error)
 		if !w.ExpectAbsent {
 			expect = strconv.Itoa(w.Expect)
 		}
+		renewal := "0"
+		if w.Renewal {
+			renewal = "1"
+		}
 		n, err := common.RDB.Eval(ctx, script, []string{cache.FullKey(cacheKey)},
-			expect, strconv.Itoa(w.Value), ms).Int()
+			expect, strconv.Itoa(w.Value), ms, renewal).Int()
 		return n == 1, err
 	}
 	defer lockAffinityBindingForMemory()()
@@ -406,7 +415,7 @@ func writeAffinityBinding(cacheKey string, w affinityBindingWrite) (bool, error)
 			return false, err
 		}
 		seen := found && !w.ExpectAbsent && current == w.Expect
-		if w.KeepUnseenTemporary && found && current < 0 && !seen {
+		if w.KeepUnseenTemporary && found && !seen && (w.Renewal || current < 0) {
 			return false, nil
 		}
 		if w.Conditional && !seen && !(w.ExpectAbsent && !found) {

@@ -531,8 +531,12 @@ func TestAffinityAvoidMarkerReadExpireAndCompareAndSet(t *testing.T) {
 // 内存与 miniredis 两种缓存各跑一遍。
 func TestLatePrimarySuccessDoesNotOverwriteAvoidOrFallbackBinding(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	for _, backend := range []string{"memory", "redis"} {
-		t.Run(backend, func(t *testing.T) {
+	for _, tc := range []struct {
+		backend        string
+		backupPriority int64
+	}{{"memory", 90}, {"redis", 90}, {"memory", 100}, {"redis", 100}} {
+		backend := tc.backend
+		t.Run(fmt.Sprintf("%s_backup_priority_%d", backend, tc.backupPriority), func(t *testing.T) {
 			setupChannelSoftCooldownTest(t, true, 60)
 			now := time.Date(2026, 12, 23, 10, 45, 0, 0, time.UTC)
 			restoreClock := SetCooldownClockForTest(func() time.Time { return now })
@@ -543,7 +547,7 @@ func TestLatePrimarySuccessDoesNotOverwriteAvoidOrFallbackBinding(t *testing.T) 
 
 			const primary, backup = 93091, 93092
 			modelName := uniqueFallbackModel("late-primary-" + backend)
-			withAffinityPriorities(t, map[int]int64{primary: 100, backup: 90})
+			withAffinityPriorities(t, map[int]int64{primary: 100, backup: tc.backupPriority})
 
 			seedPrimary := func(session string) {
 				s := newTworkSessionAffinityContext("/v1/responses", modelName, session)
@@ -607,7 +611,25 @@ func TestLatePrimarySuccessDoesNotOverwriteAvoidOrFallbackBinding(t *testing.T) 
 				assert.Equal(t, backup, id, "备用成功后应写入降级绑定，不能被并发 A 破坏")
 				snap, ok := getAffinityBindingSnapshot(check)
 				require.True(t, ok)
-				assert.False(t, snap.Deadline.IsZero(), "应为限时降级绑定")
+				assert.Equal(t, tc.backupPriority == 100, snap.Deadline.IsZero(), "备用优先级较低时为限时降级绑定，同级时为普通绑定")
+			})
+
+			t.Run("④_A是没有绑定的首个请求且在备用成功后才成功", func(t *testing.T) {
+				session := fmt.Sprintf("s-first-%s-%d", backend, time.Now().UnixNano())
+				reqA := newTworkSessionAffinityContext("/v1/responses", modelName, session)
+				reqB := newTworkSessionAffinityContext("/v1/responses", modelName, session)
+				_, _ = GetPreferredChannelByAffinity(reqA, modelName, "default")
+				_, _ = GetPreferredChannelByAffinity(reqB, modelName, "default")
+				t.Cleanup(func() { ClearCurrentChannelAffinityCache(reqA) })
+				require.True(t, AvoidChannelForCurrentConversation(reqB, primary))
+				reqC := newTworkSessionAffinityContext("/v1/responses", modelName, session)
+				_, _ = GetPreferredChannelByAffinity(reqC, modelName, "default")
+				RecordAffinityUncooledFallbackCandidate(reqC, primary, modelName)
+				RecordChannelAffinity(reqC, backup)
+				RecordChannelAffinity(reqA, primary)
+				id, found := GetPreferredChannelByAffinity(newTworkSessionAffinityContext("/v1/responses", modelName, session), modelName, "default")
+				require.True(t, found)
+				assert.Equal(t, backup, id)
 			})
 
 			t.Run("③_A晚成功发生在备用已成功之后", func(t *testing.T) {
