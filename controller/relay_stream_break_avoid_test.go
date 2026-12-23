@@ -947,10 +947,9 @@ func TestStreamBreakAvoidAndCountReadyBeforeErrorFrameReachesClient(t *testing.T
 	}
 }
 
-// 同对话并发端到端（Chat、Responses、Claude 及 Chat+miniredis）：
-// 请求 A 先在主渠道开始并挂住；请求 B 在主渠道断流写避让标记；A 随后在主渠道成功；
-// 下一轮同一对话必须走备用（A 晚成功不得盖掉避让标记），其他对话仍走主渠道，60 秒后回主渠道。
-func TestStreamBreakLatePrimarySuccessDoesNotOverwriteAvoidAcrossProtocols(t *testing.T) {
+// 已知取舍（Chat、Responses、Claude 及 Chat+miniredis）：同一对话更早开始的请求 A 在 B 断流后才在主渠道成功，会盖掉避让标记，
+// 这条对话下一轮提前回主渠道（那里刚成功过、通常还有缓存）。其他对话不受影响，A 也不抵消断流计数，反复断流仍停用渠道。
+func TestStreamBreakLatePrimarySuccessReturnsConversationAndKeepsFailureCount(t *testing.T) {
 	type protoCase struct {
 		name        string
 		proto       string
@@ -1059,29 +1058,31 @@ func TestStreamBreakLatePrimarySuccessDoesNotOverwriteAvoidAcrossProtocols(t *te
 			}()
 			<-aEntered
 
+			env.clock.Advance(time.Second) // A 早于断流开始
 			wB := sendReq(env, tc.proto, "conv-race", true)
 			assert.Contains(t, wB.Body.String(), "写了一半")
 
-			// A 在 B 写完避让标记后才成功返回：不得把避让标记盖回主渠道。
+			// A 在 B 写完避让标记后才成功返回。
 			close(releaseA)
 			wA := <-aDone
 			require.Equal(t, http.StatusOK, wA.Code)
 			_ = env.takeHits()
 
-			// 恢复主渠道：下一轮同一对话必须走备用，其他对话仍走主渠道，60 秒后回到主渠道。
 			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "主渠道回复") })
 			wNext := sendReq(env, tc.proto, "conv-race", tc.proto != "chat")
 			require.Equal(t, http.StatusOK, wNext.Code)
-			assert.Equal(t, []string{"backup"}, env.takeHits(), "A 晚成功不得盖掉 B 写的避让标记，下一轮必须走备用")
+			assert.Equal(t, []string{"primary"}, env.takeHits(), "A 晚成功后这条对话提前回主渠道")
 
 			wOther := sendReq(env, tc.proto, "conv-other", tc.proto != "chat")
 			require.Equal(t, http.StatusOK, wOther.Code)
 			assert.Equal(t, []string{"primary"}, env.takeHits(), "其他对话仍应走主渠道")
 
-			env.clock.Advance(61 * time.Second)
-			wReturn := sendReq(env, tc.proto, "conv-race", tc.proto != "chat")
-			require.Equal(t, http.StatusOK, wReturn.Code)
-			assert.Equal(t, []string{"primary"}, env.takeHits(), "60 秒降级到期后应回到主渠道")
+			// A 早于首次断流开始，不抵消计数：3 秒后再断流一次仍停用整个渠道（上面两条与断流同一时刻开始，也不抵消）。
+			env.clock.Advance(3 * time.Second)
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
+			_ = sendReq(env, tc.proto, "conv-other", true)
+			_, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
+			assert.True(t, cooling, "较早请求晚成功不能抵消断流计数")
 		})
 	}
 }

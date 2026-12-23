@@ -526,148 +526,9 @@ func TestAffinityAvoidMarkerReadExpireAndCompareAndSet(t *testing.T) {
 	}
 }
 
-// 同对话并发：请求 A 先在主渠道开始；请求 B 断流写避让标记；A 晚成功分别发生在
-// ① 续发之前 ② 备用正在执行 ③ 备用已成功 三种时序，避让标记与降级绑定都不得被 A 盖回主渠道，且备用降级绑定可正常写入。
-// 内存与 miniredis 两种缓存各跑一遍。
-func TestLatePrimarySuccessDoesNotOverwriteAvoidOrFallbackBinding(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	for _, tc := range []struct {
-		backend        string
-		backupPriority int64
-	}{{"memory", 90}, {"redis", 90}, {"memory", 100}, {"redis", 100}} {
-		backend := tc.backend
-		t.Run(fmt.Sprintf("%s_backup_priority_%d", backend, tc.backupPriority), func(t *testing.T) {
-			setupChannelSoftCooldownTest(t, true, 60)
-			now := time.Date(2026, 12, 23, 10, 45, 0, 0, time.UTC)
-			restoreClock := SetCooldownClockForTest(func() time.Time { return now })
-			t.Cleanup(restoreClock)
-			if backend == "redis" {
-				useMiniRedisForAffinity(t)
-			}
-
-			const primary, backup = 93091, 93092
-			modelName := uniqueFallbackModel("late-primary-" + backend)
-			withAffinityPriorities(t, map[int]int64{primary: 100, backup: tc.backupPriority})
-
-			seedPrimary := func(session string) {
-				s := newTworkSessionAffinityContext("/v1/responses", modelName, session)
-				_, _ = GetPreferredChannelByAffinity(s, modelName, "default")
-				RecordChannelAffinity(s, primary)
-				t.Cleanup(func() { ClearCurrentChannelAffinityCache(s) })
-			}
-
-			t.Run("①_A晚成功发生在续发之前", func(t *testing.T) {
-				session := fmt.Sprintf("s-before-retry-%s-%d", backend, time.Now().UnixNano())
-				seedPrimary(session)
-
-				reqA := newTworkSessionAffinityContext("/v1/responses", modelName, session)
-				idA, foundA := GetPreferredChannelByAffinity(reqA, modelName, "default")
-				require.True(t, foundA)
-				require.Equal(t, primary, idA)
-
-				reqB := newTworkSessionAffinityContext("/v1/responses", modelName, session)
-				_, _ = GetPreferredChannelByAffinity(reqB, modelName, "default")
-				require.True(t, AvoidChannelForCurrentConversation(reqB, primary))
-
-				// A 随后在主渠道成功：比较写入发现值已变为避让标记，不得盖回主渠道。
-				RecordChannelAffinity(reqA, primary)
-
-				reqNext := newTworkSessionAffinityContext("/v1/responses", modelName, session)
-				id, found := GetPreferredChannelByAffinity(reqNext, modelName, "default")
-				assert.False(t, found, "避让标记不能被 A 的晚成功盖回主渠道")
-				assert.Zero(t, id)
-				assert.Equal(t, primary, getAffinityAvoidedChannelID(reqNext))
-			})
-
-			t.Run("②_A晚成功发生在备用正在执行期间", func(t *testing.T) {
-				session := fmt.Sprintf("s-during-backup-%s-%d", backend, time.Now().UnixNano())
-				seedPrimary(session)
-
-				reqA := newTworkSessionAffinityContext("/v1/responses", modelName, session)
-				idA, foundA := GetPreferredChannelByAffinity(reqA, modelName, "default")
-				require.True(t, foundA)
-				require.Equal(t, primary, idA)
-
-				reqB := newTworkSessionAffinityContext("/v1/responses", modelName, session)
-				_, _ = GetPreferredChannelByAffinity(reqB, modelName, "default")
-				require.True(t, AvoidChannelForCurrentConversation(reqB, primary))
-
-				// 续发请求 C 读到避让标记并切到备用执行中。
-				reqC := newTworkSessionAffinityContext("/v1/responses", modelName, session)
-				_, foundC := GetPreferredChannelByAffinity(reqC, modelName, "default")
-				require.False(t, foundC)
-				require.Equal(t, primary, getAffinityAvoidedChannelID(reqC))
-				RecordAffinityUncooledFallbackCandidate(reqC, primary, modelName)
-
-				// 备用执行期间 A 晚成功：不得盖掉避让标记。
-				RecordChannelAffinity(reqA, primary)
-
-				// 随后 C 在备用成功：应能顺利把避让标记写成 60s 降级绑定。
-				RecordChannelAffinity(reqC, backup)
-
-				check := newTworkSessionAffinityContext("/v1/responses", modelName, session)
-				id, found := GetPreferredChannelByAffinity(check, modelName, "default")
-				require.True(t, found)
-				assert.Equal(t, backup, id, "备用成功后应写入降级绑定，不能被并发 A 破坏")
-				snap, ok := getAffinityBindingSnapshot(check)
-				require.True(t, ok)
-				assert.Equal(t, tc.backupPriority == 100, snap.Deadline.IsZero(), "备用优先级较低时为限时降级绑定，同级时为普通绑定")
-			})
-
-			t.Run("④_A是没有绑定的首个请求且在备用成功后才成功", func(t *testing.T) {
-				session := fmt.Sprintf("s-first-%s-%d", backend, time.Now().UnixNano())
-				reqA := newTworkSessionAffinityContext("/v1/responses", modelName, session)
-				reqB := newTworkSessionAffinityContext("/v1/responses", modelName, session)
-				_, _ = GetPreferredChannelByAffinity(reqA, modelName, "default")
-				_, _ = GetPreferredChannelByAffinity(reqB, modelName, "default")
-				t.Cleanup(func() { ClearCurrentChannelAffinityCache(reqA) })
-				require.True(t, AvoidChannelForCurrentConversation(reqB, primary))
-				reqC := newTworkSessionAffinityContext("/v1/responses", modelName, session)
-				_, _ = GetPreferredChannelByAffinity(reqC, modelName, "default")
-				RecordAffinityUncooledFallbackCandidate(reqC, primary, modelName)
-				RecordChannelAffinity(reqC, backup)
-				RecordChannelAffinity(reqA, primary)
-				id, found := GetPreferredChannelByAffinity(newTworkSessionAffinityContext("/v1/responses", modelName, session), modelName, "default")
-				require.True(t, found)
-				assert.Equal(t, backup, id)
-			})
-
-			t.Run("③_A晚成功发生在备用已成功之后", func(t *testing.T) {
-				session := fmt.Sprintf("s-after-backup-%s-%d", backend, time.Now().UnixNano())
-				seedPrimary(session)
-
-				reqA := newTworkSessionAffinityContext("/v1/responses", modelName, session)
-				idA, foundA := GetPreferredChannelByAffinity(reqA, modelName, "default")
-				require.True(t, foundA)
-				require.Equal(t, primary, idA)
-
-				reqB := newTworkSessionAffinityContext("/v1/responses", modelName, session)
-				_, _ = GetPreferredChannelByAffinity(reqB, modelName, "default")
-				require.True(t, AvoidChannelForCurrentConversation(reqB, primary))
-
-				reqC := newTworkSessionAffinityContext("/v1/responses", modelName, session)
-				_, foundC := GetPreferredChannelByAffinity(reqC, modelName, "default")
-				require.False(t, foundC)
-				require.Equal(t, primary, getAffinityAvoidedChannelID(reqC))
-				RecordAffinityUncooledFallbackCandidate(reqC, primary, modelName)
-				RecordChannelAffinity(reqC, backup)
-
-				// 备用已写降级绑定后，A 才晚成功：不得把降级绑定盖回主渠道。
-				RecordChannelAffinity(reqA, primary)
-
-				check := newTworkSessionAffinityContext("/v1/responses", modelName, session)
-				id, found := GetPreferredChannelByAffinity(check, modelName, "default")
-				require.True(t, found)
-				assert.Equal(t, backup, id, "降级绑定不能被 A 的晚成功盖回主渠道")
-			})
-		})
-	}
-}
-
 // 普通绑定写入全路径验证（内存与 miniredis 两种缓存）：
-// 重试删绑、无快照新对话、同对话并发正常成功续期 TTL、避让放开后原渠道成功、过期降级/避让键仍在缓存时恢复写回主渠道，
-// 以及大渠道 ID / 软冷却关闭时保持无条件写。
-func TestNormalAffinityBindingKeepsUnseenTemporaryAllPaths(t *testing.T) {
+// 重试删绑、无快照新对话、同对话并发正常成功续期 TTL、避让放开后原渠道成功、过期降级/避让键仍在缓存时恢复写回主渠道。
+func TestNormalAffinityBindingAllPaths(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, backend := range []string{"memory", "redis"} {
 		t.Run(backend, func(t *testing.T) {
@@ -783,8 +644,7 @@ func TestNormalAffinityBindingKeepsUnseenTemporaryAllPaths(t *testing.T) {
 			assert.Equal(t, primary, id, "避让放开后原渠道成功应能把避让标记换成原渠道绑定")
 			assert.Zero(t, getAffinityAvoidedChannelID(cRelAfter))
 
-			// 5. 恢复试探成功写回主渠道：已过期的降级绑定与避让标记仍留在缓存里时，读取会记录原始快照，
-			//    不误判为降级续绑，且比较写入能把过期值替换为主渠道绑定。
+			// 5. 恢复试探成功写回主渠道：已过期的降级绑定与避让标记仍留在缓存里时，当作没有绑定，主渠道成功后照常写回。
 			for _, expiredKind := range []string{"expired_fallback", "expired_avoid"} {
 				sExp := fmt.Sprintf("s-%s-%s-%d", expiredKind, backend, time.Now().UnixNano())
 				cExpSeed := newTworkSessionAffinityContext("/v1/responses", modelName, sExp)
@@ -807,29 +667,12 @@ func TestNormalAffinityBindingKeepsUnseenTemporaryAllPaths(t *testing.T) {
 				assert.Zero(t, id)
 				assert.Zero(t, getAffinityAvoidedChannelID(cProbe))
 
-				// 确认不会把过期快照误判成降级续绑：对 backup 或 primary 都应生成普通绑定而非降级绑定。
-				wCheck, okWrite := affinityBindingValue(cProbe, expKey, backup, time.Hour)
-				require.True(t, okWrite)
-				assert.Equal(t, backup, wCheck.Value, "过期快照 ChannelID=0/Deadline=zero 不得误触发降级续绑")
-				assert.True(t, wCheck.KeepUnseenTemporary && !wCheck.ExpectAbsent && wCheck.Expect == rawExpired)
-
 				RecordChannelAffinity(cProbe, primary)
 				cAfter := newTworkSessionAffinityContext("/v1/responses", modelName, sExp)
 				id, found = GetPreferredChannelByAffinity(cAfter, modelName, "default")
 				require.True(t, found, "%s 键仍在缓存时恢复试探成功必须写回主渠道", expiredKind)
 				assert.Equal(t, primary, id)
 			}
-
-			// 6. 大渠道 ID 与软冷却关闭时保持无条件写。
-			cBig := newTworkSessionAffinityContext("/v1/responses", modelName, "big")
-			wBig, okBig := affinityBindingValue(cBig, "k", affinityDeadlineFactor, time.Hour)
-			require.True(t, okBig)
-			assert.False(t, wBig.Conditional || wBig.KeepUnseenTemporary, "渠道 ID >= affinityDeadlineFactor 保持无条件写")
-
-			setupChannelSoftCooldownTest(t, false, 60)
-			wOff, okOff := affinityBindingValue(cBig, "k", primary, time.Hour)
-			require.True(t, okOff)
-			assert.False(t, wOff.Conditional || wOff.KeepUnseenTemporary, "软冷却关闭时保持无条件写")
 		})
 	}
 }
