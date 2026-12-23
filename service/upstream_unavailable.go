@@ -113,13 +113,35 @@ func IsUpstreamCongestionError(err *types.NewAPIError) bool {
 	return false
 }
 
+// hasImmediateCooldownCode 判断错误码是否要求立即冷却（不走偶发计数）：
+// 含显式真限流/配额码、流内数字 401/402/403/404/429 码、或错误码本身归类为 rate_limit（如 rate_limit_error / rate_limit）。
+func hasImmediateCooldownCode(err *types.NewAPIError) bool {
+	if hasExplicitRateLimitCode(err) {
+		return true
+	}
+	oai := err.ToOpenAIError()
+	for _, code := range []string{
+		normalizeModelHealthText(openAIErrorCodeToString(oai.Code)),
+		normalizeModelHealthText(openAIErrorCodeToString(err.GetErrorCode())),
+	} {
+		switch code {
+		case "401", "402", "403", "404", "429":
+			return true
+		}
+		if classifyChannelSoftCooldownError(0, code) == "rate_limit" {
+			return true
+		}
+	}
+	return false
+}
+
 // IsTransientChannelFailure 判断可切换的渠道侧故障是否属于偶发类（第 2 类）：
-// 非硬故障、非配置错误、非真 429/明确限流配额码、非排队超限（主要是 5xx、连接失败、流中断）。
+// 非硬故障、非配置错误、非真 429/明确限流配额码、非流内数字 401-404/429 码、非排队超限（主要是 5xx、连接失败、流中断）。
 func IsTransientChannelFailure(err *types.NewAPIError) bool {
 	if !IsChannelSideFailure(err) || IsUpstreamRequestRejection(err) || IsUpstreamCongestionError(err) || IsHardChannelFailure(err) || types.IsChannelError(err) {
 		return false
 	}
-	if err.StatusCode == http.StatusTooManyRequests || hasExplicitRateLimitCode(err) {
+	if err.StatusCode == http.StatusTooManyRequests || hasImmediateCooldownCode(err) {
 		return false
 	}
 	return classifyChannelSoftCooldownError(err.StatusCode, err.ToOpenAIError().Type) != "rate_limit"
@@ -189,7 +211,8 @@ func IsChannelSideFailure(err *types.NewAPIError) bool {
 		return false
 	}
 	// 渠道鉴权失败、没开通该模型：有的上游用 400 回，也是渠道的问题。
-	if hasHardChannelMarker(errType, errCode) {
+	// 流内错误常被包成 5xx：若带明确限流/数字码，即使 type=invalid_request_error 仍算渠道故障；HTTP 400 保持基线行为。
+	if hasHardChannelMarker(errType, errCode) || (err.StatusCode >= http.StatusInternalServerError && hasImmediateCooldownCode(err)) {
 		return true
 	}
 	switch err.StatusCode {

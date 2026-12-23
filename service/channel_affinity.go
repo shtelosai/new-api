@@ -621,14 +621,22 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 			return 0, false
 		}
 		if found {
-			channelID, deadline := decodeAffinityValue(value)
+			channelID, deadline, avoid := decodeAffinityValue(value)
 			if !deadline.IsZero() && !CooldownNow().Before(deadline) {
-				// 降级绑定过了期限：当没有绑定，重新按优先级选（见 channel_affinity_fallback.go）。
+				// 降级绑定或避让标记过了期限：当没有绑定，重新按优先级选（见 channel_affinity_fallback.go）。
+				setAffinityAvoidedChannelID(c, 0)
 				return 0, false
 			}
+			if avoid {
+				setAffinityBindingSnapshot(c, affinityBindingSnapshot{CacheKey: cacheKeyFull, RawValue: value})
+				setAffinityAvoidedChannelID(c, channelID)
+				return 0, false
+			}
+			setAffinityAvoidedChannelID(c, 0)
 			setAffinityBindingSnapshot(c, affinityBindingSnapshot{CacheKey: cacheKeyFull, RawValue: value, ChannelID: channelID, Deadline: deadline})
 			return channelID, true
 		}
+		setAffinityAvoidedChannelID(c, 0)
 		return 0, false
 	}
 	return 0, false

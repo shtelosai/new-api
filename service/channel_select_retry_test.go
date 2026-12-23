@@ -303,3 +303,80 @@ func TestAllChannelsCoolingErrorRetryAfterUsesEarliestExpiry(t *testing.T) {
 	err.earliestExpiresAt = time.Now().Add(-time.Second)
 	assert.Equal(t, 1, err.RetryAfterSeconds())
 }
+
+// ⑩ + 避让选路单元测试（内存与 miniredis 两种缓存）：
+//  1. 避让跳过原渠道时不调用 GetChannelSoftCooldown（不占用原渠道的恢复试探名额），不改调用方 ExcludedChannelIds，
+//     日志只在 admin_info.soft_cooldown 输出 avoided_channel_id 且不写入 skipped_channel_ids；
+//  2. 仅一个渠道或备用都在冷却时，在 claimCoolingFallback 之前放开避让照常用原渠道，绝不返回 503/ErrAllChannelsCooling。
+func TestCacheGetRandomSatisfiedChannelAvoidsWithoutProbeLeaseAndReleasesWhenNecessary(t *testing.T) {
+	for _, backend := range []string{"memory", "redis"} {
+		t.Run(backend, func(t *testing.T) {
+			cleanServiceTokenRoutingTables(t)
+			previousMemoryCacheEnabled := common.MemoryCacheEnabled
+			common.MemoryCacheEnabled = true
+			t.Cleanup(func() { common.MemoryCacheEnabled = previousMemoryCacheEnabled })
+			setupChannelSoftCooldownTest(t, true, 60)
+			if backend == "redis" {
+				useMiniRedisForAffinity(t)
+			}
+
+			modelName := "retry-avoid-" + backend
+			seedRetryChannel(t, 3281, modelName, 95)
+			seedRetryChannel(t, 3282, modelName, 10)
+			model.InitChannelCache()
+
+			// 给主渠道 3281 放一条已过期的冷却记录（等待 30s 恢复试探名额）。
+			key := fmt.Sprintf("%d:%s", 3281, modelName)
+			t.Cleanup(func() { _, _ = getChannelSoftCooldownCache().DeleteMany([]string{key}) })
+			expiredAt := time.Now().Add(-time.Second)
+			require.NoError(t, getChannelSoftCooldownCache().SetWithTTL(key, ChannelSoftCooldownEntry{
+				ExpiresAt:        expiredAt,
+				ExpiresAtMs:      expiredAt.UnixMilli(),
+				ProbeAfterExpiry: true,
+				Strikes:          1,
+			}, time.Hour))
+
+			// 1. 避让 3281 -> 选到 3282，不改调用方 ExcludedChannelIds，日志记 avoided_channel_id 且不进 skipped_channel_ids。
+			callerExcluded := map[int]struct{}{9999: {}}
+			param := newRetrySelectionParam(modelName)
+			param.UseSoftFailureCooldown = true
+			param.ExcludedChannelIds = callerExcluded
+			setAffinityAvoidedChannelID(param.Ctx, 3281)
+
+			ch, _, err := CacheGetRandomSatisfiedChannel(param)
+			require.NoError(t, err)
+			require.NotNil(t, ch)
+			assert.Equal(t, 3282, ch.Id)
+			assert.Equal(t, map[int]struct{}{9999: {}}, callerExcluded, "避让不得修改调用方传入的 ExcludedChannelIds")
+			adminInfo := map[string]interface{}{}
+			AppendChannelSoftCooldownAdminInfo(param.Ctx, adminInfo)
+			sc, ok := adminInfo["soft_cooldown"].(map[string]interface{})
+			require.True(t, ok, "仅有 avoided_channel_id 时也必须输出 admin_info.soft_cooldown")
+			assert.Equal(t, 3281, sc["avoided_channel_id"])
+			assert.Empty(t, sc["skipped_channel_ids"])
+
+			// 另一请求立刻检查 3281 的冷却：必须能拿到恢复试探名额（证明上面的避让未调用 GetChannelSoftCooldown）。
+			probeParam := newRetrySelectionParam(modelName)
+			probeParam.Ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+			_, cooling := GetChannelSoftCooldown(probeParam.Ctx, 3281, modelName)
+			assert.False(t, cooling, "避让不能占用原渠道的恢复试探名额")
+
+			// 清理 3281 冷却记录，令备用 3282 冷却 -> 避让 3281 发现无其他可用渠道时放开避让，直接选回 3281。
+			_, _ = getChannelSoftCooldownCache().DeleteMany([]string{key})
+			cleanupChannelSoftCooldownKey(t, 3282, modelName)
+			RecordChannelSoftCooldown(nil, 3282, modelName, 429, "rate_limit_error")
+
+			releaseExcluded := map[int]struct{}{9998: {}}
+			releaseParam := newRetrySelectionParam(modelName)
+			releaseParam.UseSoftFailureCooldown = true
+			releaseParam.ExcludedChannelIds = releaseExcluded
+			setAffinityAvoidedChannelID(releaseParam.Ctx, 3281)
+
+			ch, _, err = CacheGetRandomSatisfiedChannel(releaseParam)
+			require.NoError(t, err)
+			require.NotNil(t, ch)
+			assert.Equal(t, 3281, ch.Id, "备用冷却时必须放开避让返回原渠道，不能报 ErrAllChannelsCooling")
+			assert.Equal(t, map[int]struct{}{9998: {}}, releaseExcluded, "放开避让也不得修改调用方传入的 ExcludedChannelIds")
+		})
+	}
+}

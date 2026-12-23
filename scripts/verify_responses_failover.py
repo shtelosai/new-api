@@ -180,6 +180,7 @@ def main():
                        'channel_health_setting.soft_failure_cooldown_seconds': str(cooldown_seconds),
                        'channel_health_setting.soft_failure_max_attempts': '3',
                        'general_setting.ping_interval_enabled': 'true', 'general_setting.ping_interval_seconds': '1',
+                       'performance_setting.monitor_enabled': 'false',
                        'channel_affinity_setting': json.dumps(affinity)}
             for key, value in affinity.items():
                 options['channel_affinity_setting.'+key] = json.dumps(value)
@@ -232,13 +233,26 @@ def main():
         assert relay('session-a')[0] == 200 and calls == [301], calls
         assert relay('session-c')[0] == 200 and calls == [301], calls
 
-        # 5. 已写出内容后断流（partial）：本次不重发、按实际用量结算，并沿用旧规则一次即整体冷却主渠道 301。
+        # 5. 已写出内容后断流（partial）：
+        #    新规则：断流一次不冷却主渠道 301，仅让断流会话 session-c 降级走备用 302（最多 cooldown_seconds，备用成功后重新起算），
+        #    别的会话 session-a 仍走主渠道 301；降级到期后 session-c 回到 301。
+        #    若反复断流（间隔 >=3 秒且期间无成功），则整渠道冷却 301，别的会话也走 302，到期后恢复。
         status, body = relay('session-c', 'partial', stream=True)
         assert status == 200 and calls == [301] and b'partial' in body and b'"type":"error"' in body, (status, calls, body)
-        # 断流一次即整体冷却 301：不仅断流会话 session-c 下一轮走 302，别的会话 session-a 也立即绕开 301 走 302。
+        # 单次断流：仅断流会话 session-c 下一轮走 302，另一会话 session-a 仍走主渠道 301（且该成功会抵消观测计数）。
         assert relay('session-c')[0] == 200 and calls == [302], calls
+        assert relay('session-a')[0] == 200 and calls == [301], calls
+        # 等待降级期限到期，session-c 回到主渠道 301。
+        time.sleep(cooldown_seconds + 0.3)
+        assert relay('session-c')[0] == 200 and calls == [301], calls
+
+        # 反复断流：断流一次，等 3.2 秒（期间无成功请求），再断流一次 -> 301 整渠道冷却，别的对话也走 302；到期后恢复。
+        status, body = relay('session-p1', 'partial', stream=True)
+        assert status == 200 and calls == [301] and b'partial' in body and b'"type":"error"' in body, (status, calls, body)
+        time.sleep(3.2)
+        status, body = relay('session-p2', 'partial', stream=True)
+        assert status == 200 and calls == [301] and b'partial' in body and b'"type":"error"' in body, (status, calls, body)
         assert relay('session-a')[0] == 200 and calls == [302], calls
-        # 等待冷却到期，试探恢复回主渠道 301。
         time.sleep(cooldown_seconds + 0.3)
         assert relay('session-a')[0] == 200 and calls == [301], calls
 
@@ -305,7 +319,7 @@ def main():
         def logs():
             with sqlite3.connect(dbpath) as db:
                 return db.execute('SELECT channel_id,quota,prompt_tokens,completion_tokens FROM logs WHERE token_id=201 AND type=2 ORDER BY id').fetchall()
-        expected_before_hb = [301, 301, 302, 301, 301, 302, 302, 302, 302, 302, 302, 301, 301, 301, 302, 302, 301]
+        expected_before_hb = [301, 301, 302, 301, 301, 302, 302, 302, 302, 302, 302, 301, 301, 301, 302, 301, 301, 301, 301, 302, 301]
         wait_until(lambda: len(logs()) == len(expected_before_hb))
         consumed = logs()
         assert [row[0] for row in consumed] == expected_before_hb, consumed
@@ -344,7 +358,8 @@ def main():
         result = {'result':'PASS','version':version,'binary_sha256':hashlib.sha256(binary.read_bytes()).hexdigest(),
                   'synthetic_only':True,'priority_failover':True,'single_transient_no_cooldown':True,
                   'sustained_3s_cooldown':True,'fallback_return_to_primary':True,'cooldown':True,
-                  'partial_stream_immediate_cooldown':True,'partial_stream_no_retry':True,
+                  'partial_stream_single_no_cooldown':True,'partial_stream_sustained_3s_cooldown':True,
+                  'partial_stream_no_retry':True,
                   'congestion_no_cooldown':True,'fixed_channel_no_retry':True,'no_permanent_disable':True,
                   'consume_logs':consumed,'no_duplicate_billing':True,'heartbeat_cases':heartbeat_cases}
         (args.output/'result.json').write_text(json.dumps(result,indent=2))
