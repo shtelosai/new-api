@@ -286,6 +286,8 @@ type affinityBindingWrite struct {
 	Conditional  bool
 	ExpectAbsent bool
 	Expect       int
+	// AllowAbsent 期望某个值时，键已不在也照写：普通绑定在长回复期间到期，成功后要能重新绑上。
+	AllowAbsent bool
 }
 
 // markAffinityBindingDeleted 本请求删掉了当前键的绑定（如亲和渠道在冷却），之后的降级写入按「没有绑定」做比较。
@@ -307,6 +309,8 @@ func expectedAffinityBinding(c *gin.Context, cacheKey string) (absent bool, raw 
 }
 
 // affinityBindingValue 写绑定前决定写什么、写多久；write=false 表示这次不写（不删现有绑定，免得误删并发请求刚写的新绑定）。
+// 软冷却启用且渠道 ID 未超限时，普通绑定与降级绑定都走比较写入（按选路时看到的快照或“不存在”做期望），
+// 防止较早开始的请求晚成功把并发写入的避让标记或降级绑定盖回主渠道；普通绑定期间到期仍可重新写；大渠道 ID 或软冷却关闭时保持无条件写。
 func affinityBindingValue(c *gin.Context, cacheKey string, boundChannelID int, fullTTL time.Duration) (affinityBindingWrite, bool) {
 	plain := affinityBindingWrite{Value: boundChannelID, TTL: fullTTL}
 	if c == nil || boundChannelID <= 0 || boundChannelID >= affinityDeadlineFactor || !operation_setting.IsSoftFailureCooldownEnabled() {
@@ -320,8 +324,9 @@ func affinityBindingValue(c *gin.Context, cacheKey string, boundChannelID int, f
 			deadline, fallback = snapshot.Deadline, true
 		}
 	}
+	absent, raw := expectedAffinityBinding(c, cacheKey)
 	if !fallback {
-		return plain, true
+		return affinityBindingWrite{Value: boundChannelID, TTL: fullTTL, Conditional: true, ExpectAbsent: absent, Expect: raw, AllowAbsent: true}, true
 	}
 	deadline = time.UnixMilli(deadline.UnixMilli()) // 绑定值存到毫秒，读写两边按同一个期限判断
 	remaining := deadline.Sub(now)
@@ -333,13 +338,12 @@ func affinityBindingValue(c *gin.Context, cacheKey string, boundChannelID int, f
 		ttl = remaining
 	}
 	// 降级写入（首写与续绑）都只在绑定仍是本请求看到的样子时才写：并发请求已经写回主渠道（如提前试探恢复）就不盖回去。
-	absent, raw := expectedAffinityBinding(c, cacheKey)
 	return affinityBindingWrite{Value: encodeAffinityValue(boundChannelID, deadline), TTL: ttl, Conditional: true, ExpectAbsent: absent, Expect: raw}, true
 }
 
-// 比较写入：ARGV[1] 为空表示要求键不存在，否则要求当前值等于它；Redis 下一步完成，晚到的命令也按执行时的值判断。
+// 比较写入：ARGV[1] 为空表示要求键不存在，否则要求当前值等于它（ARGV[4]=='1' 时键不存在也可以）；Redis 下一步完成，晚到的命令也按执行时的值判断。
 const compareAndSetAffinityScript = `local current = redis.call('GET', KEYS[1])
-if (ARGV[1] == '' and not current) or (ARGV[1] ~= '' and current == ARGV[1]) then
+if (not current and (ARGV[1] == '' or ARGV[4] == '1')) or (current and current == ARGV[1]) then
   redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
   return 1
 end
@@ -378,8 +382,12 @@ func writeAffinityBinding(cacheKey string, w affinityBindingWrite) (bool, error)
 		if !w.ExpectAbsent {
 			expect = strconv.Itoa(w.Expect)
 		}
+		allowAbsent := "0"
+		if w.AllowAbsent {
+			allowAbsent = "1"
+		}
 		n, err := common.RDB.Eval(ctx, compareAndSetAffinityScript, []string{cache.FullKey(cacheKey)},
-			expect, strconv.Itoa(w.Value), ms).Int()
+			expect, strconv.Itoa(w.Value), ms, allowAbsent).Int()
 		return n == 1, err
 	}
 	defer lockAffinityBindingForMemory()()
@@ -388,7 +396,7 @@ func writeAffinityBinding(cacheKey string, w affinityBindingWrite) (bool, error)
 		if err != nil {
 			return false, err
 		}
-		if w.ExpectAbsent && found || !w.ExpectAbsent && (!found || current != w.Expect) {
+		if found && (w.ExpectAbsent || current != w.Expect) || !found && !w.ExpectAbsent && !w.AllowAbsent {
 			return false, nil
 		}
 	}

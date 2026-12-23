@@ -624,6 +624,8 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 			channelID, deadline, avoid := decodeAffinityValue(value)
 			if !deadline.IsZero() && !CooldownNow().Before(deadline) {
 				// 降级绑定或避让标记过了期限：当没有绑定，重新按优先级选（见 channel_affinity_fallback.go）。
+				// 仍记录原始快照（ChannelID=0、Deadline 零值），让之后的比较写入按真实读到的值替换，不因过期键尚未清除而写不进去。
+				setAffinityBindingSnapshot(c, affinityBindingSnapshot{CacheKey: cacheKeyFull, RawValue: value})
 				setAffinityAvoidedChannelID(c, 0)
 				return 0, false
 			}

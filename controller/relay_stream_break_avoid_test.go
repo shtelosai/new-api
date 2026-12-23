@@ -947,6 +947,145 @@ func TestStreamBreakAvoidAndCountReadyBeforeErrorFrameReachesClient(t *testing.T
 	}
 }
 
+// 同对话并发端到端（Chat、Responses、Claude 及 Chat+miniredis）：
+// 请求 A 先在主渠道开始并挂住；请求 B 在主渠道断流写避让标记；A 随后在主渠道成功；
+// 下一轮同一对话必须走备用（A 晚成功不得盖掉避让标记），其他对话仍走主渠道，60 秒后回主渠道。
+func TestStreamBreakLatePrimarySuccessDoesNotOverwriteAvoidAcrossProtocols(t *testing.T) {
+	type protoCase struct {
+		name        string
+		proto       string
+		useRedis    bool
+		setup       func(env *cooldownPolicyEnv)
+		writeOK     func(w http.ResponseWriter, text string)
+		writeBroken func(w http.ResponseWriter)
+	}
+	cases := []protoCase{
+		{
+			name:    "chat",
+			proto:   "chat",
+			writeOK: writeOpenAIChatOK,
+			writeBroken: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n"+
+					"data: {\"error\":{\"message\":\"upstream dropped\",\"type\":\"server_error\"}}\n\n")
+			},
+		},
+		{
+			name:     "chat_redis",
+			proto:    "chat",
+			useRedis: true,
+			writeOK:  writeOpenAIChatOK,
+			writeBroken: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n"+
+					"data: {\"error\":{\"message\":\"upstream dropped\",\"type\":\"server_error\"}}\n\n")
+			},
+		},
+		{
+			name:    "responses",
+			proto:   "responses",
+			setup:   func(env *cooldownPolicyEnv) { env.enableTworkResponses() },
+			writeOK: writeResponsesStreamOK,
+			writeBroken: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"写了一半\"}\n\n"+
+					`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"upstream dropped"}}}`+"\n\n")
+			},
+		},
+		{
+			name:    "claude",
+			proto:   "claude",
+			setup:   func(env *cooldownPolicyEnv) { env.enableAnthropicChannels() },
+			writeOK: writeClaudeStreamOK,
+			writeBroken: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "event: message_start\n"+
+					`data: {"type":"message_start","message":{"id":"msg_half","type":"message","role":"assistant","model":"claude-test","content":[],"stop_reason":null,"usage":{"input_tokens":5,"output_tokens":1}}}`+"\n\n"+
+					"event: content_block_start\n"+
+					`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`+"\n\n"+
+					"event: content_block_delta\n"+
+					`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"写了一半"}}`+"\n\n"+
+					"event: error\n"+
+					`data: {"type":"error","error":{"type":"api_error","message":"upstream dropped"}}`+"\n\n")
+			},
+		},
+	}
+
+	sendReq := func(env *cooldownPolicyEnv, proto, session string, stream bool) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		env.router.ServeHTTP(w, env.newProtocolRequest(context.Background(), proto, session, stream))
+		return w
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newCooldownPolicyEnv(t, "late-primary-e2e-"+tc.name, 2, 5, false)
+			if tc.setup != nil {
+				tc.setup(env)
+			}
+			if tc.useRedis {
+				_, _ = useMiniRedisForCooldownPolicyTest(t)
+			}
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "主渠道回复") })
+			env.setBackup(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "备用渠道回复") })
+
+			// 预热：建立同对话与另一对话对主渠道的粘性。
+			require.Equal(t, http.StatusOK, sendReq(env, tc.proto, "conv-race", tc.proto != "chat").Code)
+			require.Equal(t, []string{"primary"}, env.takeHits())
+			require.Equal(t, http.StatusOK, sendReq(env, tc.proto, "conv-other", tc.proto != "chat").Code)
+			require.Equal(t, []string{"primary"}, env.takeHits())
+
+			// 请求 A 先在主渠道开始并挂住；请求 B 随后进入主渠道并断流写避让标记。
+			aEntered := make(chan struct{})
+			releaseA := make(chan struct{})
+			var primaryCalls atomic.Int32
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+				if primaryCalls.Add(1) == 1 {
+					close(aEntered)
+					<-releaseA
+					tc.writeOK(w, "主渠道回复")
+					return
+				}
+				tc.writeBroken(w)
+			})
+
+			aDone := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				aDone <- sendReq(env, tc.proto, "conv-race", tc.proto != "chat")
+			}()
+			<-aEntered
+
+			wB := sendReq(env, tc.proto, "conv-race", true)
+			assert.Contains(t, wB.Body.String(), "写了一半")
+
+			// A 在 B 写完避让标记后才成功返回：不得把避让标记盖回主渠道。
+			close(releaseA)
+			wA := <-aDone
+			require.Equal(t, http.StatusOK, wA.Code)
+			_ = env.takeHits()
+
+			// 恢复主渠道：下一轮同一对话必须走备用，其他对话仍走主渠道，60 秒后回到主渠道。
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "主渠道回复") })
+			wNext := sendReq(env, tc.proto, "conv-race", tc.proto != "chat")
+			require.Equal(t, http.StatusOK, wNext.Code)
+			assert.Equal(t, []string{"backup"}, env.takeHits(), "A 晚成功不得盖掉 B 写的避让标记，下一轮必须走备用")
+
+			wOther := sendReq(env, tc.proto, "conv-other", tc.proto != "chat")
+			require.Equal(t, http.StatusOK, wOther.Code)
+			assert.Equal(t, []string{"primary"}, env.takeHits(), "其他对话仍应走主渠道")
+
+			env.clock.Advance(61 * time.Second)
+			wReturn := sendReq(env, tc.proto, "conv-race", tc.proto != "chat")
+			require.Equal(t, http.StatusOK, wReturn.Code)
+			assert.Equal(t, []string{"primary"}, env.takeHits(), "60 秒降级到期后应回到主渠道")
+		})
+	}
+}
+
 // ⑩ 避让不占用原渠道的恢复试探名额（经真实 Relay+Distribute 路由，覆盖内存与 miniredis）。
 func TestStreamBreakAvoidanceDoesNotConsumePrimaryRecoveryProbeLease(t *testing.T) {
 	for _, useRedis := range []bool{false, true} {
