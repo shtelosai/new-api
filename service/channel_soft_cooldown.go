@@ -309,7 +309,7 @@ func AppendChannelSoftCooldownAdminInfo(c *gin.Context, adminInfo map[string]int
 	if !info.Applied && len(info.SkippedChannelIDs) == 0 && !info.CacheDegraded && !info.AffinityCleared && info.ReasonClass == "" && info.AvoidedChannelID == 0 {
 		return
 	}
-	streamCommitted := common.GetContextKeyBool(c, constant.ContextKeyClaudeStreamCommitted) || TworkResponsesStreamCommitted(c)
+	streamCommitted := common.GetContextKeyBool(c, constant.ContextKeyClaudeStreamCommitted) || common.GetContextKeyBool(c, constant.ContextKeyOpenAIStreamCommitted) || TworkResponsesStreamCommitted(c)
 	cacheBackend := info.CacheBackend
 	if cacheBackend == "" {
 		cacheBackend = channelSoftCooldownCacheBackend()

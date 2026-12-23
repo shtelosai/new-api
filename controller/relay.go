@@ -236,7 +236,7 @@ func recordChannelSoftFailoverTerminalOutcome(c *gin.Context, succeeded bool) {
 	outcome := service.SoftFailoverOutcomeExhausted
 	if succeeded {
 		outcome = service.SoftFailoverOutcomeSameRequestSuccess
-	} else if common.GetContextKeyBool(c, constant.ContextKeyClaudeStreamCommitted) || service.TworkResponsesStreamCommitted(c) {
+	} else if common.GetContextKeyBool(c, constant.ContextKeyClaudeStreamCommitted) || common.GetContextKeyBool(c, constant.ContextKeyOpenAIStreamCommitted) || service.TworkResponsesStreamCommitted(c) {
 		outcome = service.SoftFailoverOutcomeDeferredAfterCommit
 	}
 	service.RecordChannelSoftFailoverOutcome(c, outcome)
@@ -451,7 +451,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				common.SetContextKey(c, constant.ContextKeyClaudeRelaySucceeded, true)
 			}
 			if useSoftFailureCooldown {
-				recordChannelSoftFailoverTerminalOutcome(c, true)
+				recordChannelSoftFailoverTerminalOutcome(c, !failedAfterCommit)
 			}
 			return
 		}

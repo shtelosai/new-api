@@ -667,6 +667,7 @@ func TestStreamBreakBillingRecordsSingleConsumeWithExpectedUsage(t *testing.T) {
 				"data: {\"error\":{\"message\":\"upstream dropped\",\"type\":\"server_error\"}}\n\n")
 		})
 
+		deferredBefore := gatheredCounterValue(t, "newapi_channel_soft_failover_total", map[string]string{"outcome": service.SoftFailoverOutcomeDeferredAfterCommit})
 		w := env.sendChat("conv-bill-chat", true)
 		assert.Contains(t, w.Body.String(), "写了一半")
 		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 3*time.Second, 10*time.Millisecond)
@@ -685,6 +686,8 @@ func TestStreamBreakBillingRecordsSingleConsumeWithExpectedUsage(t *testing.T) {
 		require.True(t, ok, "Chat 断流消费日志应含 admin_info.soft_cooldown")
 		assert.Equal(t, "transient", sc["reason_class"])
 		assert.Equal(t, false, sc["applied"])
+		assert.Equal(t, true, sc["stream_semantic_committed"])
+		assert.Equal(t, deferredBefore+1, gatheredCounterValue(t, "newapi_channel_soft_failover_total", map[string]string{"outcome": service.SoftFailoverOutcomeDeferredAfterCommit}), "断流应记为切换延到下一轮，不能记成本次成功")
 	})
 
 	t.Run("responses", func(t *testing.T) {
