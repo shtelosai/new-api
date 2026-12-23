@@ -160,28 +160,32 @@ func openAsyncManager(config AsyncConfig, routes map[string]Route, client *http.
 	return manager, nil
 }
 
+// 查询上游只有几 KB，与上传参考图、下载图片分开推进：带宽紧张时一次传输要几十秒，不能让查询排在后面等。
+const asyncPollWorkers = 8
+
 func (m *AsyncManager) Start() {
 	m.start.Do(func() {
-		m.loop.Add(1)
-		go func() {
-			defer m.loop.Done()
-			ticker := time.NewTicker(m.interval)
-			defer ticker.Stop()
-			for {
-				if m.ctx.Err() != nil {
-					return
-				}
-				if err := m.runOnce(m.ctx); err != nil && m.ctx.Err() == nil {
-					log.Print("异步图片任务存储处理失败，将保留任务并重试查询")
-				}
-				select {
-				case <-m.ctx.Done():
-					return
-				case <-ticker.C:
-				}
-			}
-		}()
+		m.loop.Go(func() { m.run(m.nextTransfers) })
+		m.loop.Go(func() { m.run(m.nextPolls) })
 	})
+}
+
+func (m *AsyncManager) run(next func() ([]asyncTask, error)) {
+	ticker := time.NewTicker(m.interval)
+	defer ticker.Stop()
+	for m.ctx.Err() == nil {
+		tasks, err := next()
+		if err == nil {
+			err = m.advanceAll(m.ctx, tasks)
+		}
+		if err != nil && m.ctx.Err() == nil {
+			log.Print("异步图片任务存储处理失败，将保留任务并重试查询")
+		}
+		select {
+		case <-m.ctx.Done():
+		case <-ticker.C:
+		}
+	}
 }
 func (m *AsyncManager) Close() error {
 	m.close.Do(func() {
@@ -287,23 +291,37 @@ func (m *AsyncManager) create(route string, request *AsyncRequest) (*asyncTask, 
 	return &task, nil
 }
 
+// runOnce 同步推进一轮：先各取一批再一起推进，同一任务一轮只走一步。
 func (m *AsyncManager) runOnce(ctx context.Context) error {
 	m.process.Lock()
 	defer m.process.Unlock()
+	transfers, err := m.nextTransfers()
+	if err != nil {
+		return err
+	}
+	polls, err := m.nextPolls()
+	if err != nil {
+		return err
+	}
+	return m.advanceAll(ctx, append(transfers, polls...))
+}
+
+// nextTransfers 取待提交和待下载的任务；这些步骤持有整张图片，并发受 workers 限制。
+func (m *AsyncManager) nextTransfers() ([]asyncTask, error) {
 	if time.Since(m.lastCleanup) >= time.Hour {
 		if err := m.cleanup(); err != nil {
-			return err
+			return nil, err
 		}
 		m.lastCleanup = time.Now()
 	}
 	if m.ctx.Err() != nil {
-		return m.ctx.Err()
+		return nil, m.ctx.Err()
 	}
 	m.subMu.Lock()
+	defer m.subMu.Unlock()
 	var candidates []asyncTask
-	if err := m.db.Select("key", "route", "status").Where("expired = ? AND (status IN ? OR (status = ? AND provider_task_id <> ? AND deadline_at > ?))", false, []string{"queued", "submitting", "running", "downloading"}, "unknown", "", time.Now().Unix()).Order("updated_at ASC, key ASC").Find(&candidates).Error; err != nil {
-		m.subMu.Unlock()
-		return err
+	if err := m.db.Select("key", "route", "status").Where("expired = ? AND status IN ?", false, []string{"queued", "submitting", "downloading"}).Order("updated_at ASC, key ASC").Find(&candidates).Error; err != nil {
+		return nil, err
 	}
 	var keys []string
 	counts := map[string]int{}
@@ -325,39 +343,45 @@ func (m *AsyncManager) runOnce(ctx context.Context) error {
 			break
 		}
 	}
-	var tasks []asyncTask
-	if len(keys) > 0 {
-		if err := m.db.Where("key IN ?", keys).Find(&tasks).Error; err != nil {
-			m.subMu.Unlock()
-			return err
-		}
+	if len(keys) == 0 {
+		return nil, nil
 	}
-	m.subMu.Unlock()
+	var tasks []asyncTask
+	err := m.db.Where("key IN ?", keys).Find(&tasks).Error
+	return tasks, err
+}
+
+// nextPolls 取待查询上游状态的任务，不读参考图。
+func (m *AsyncManager) nextPolls() ([]asyncTask, error) {
+	var tasks []asyncTask
+	err := m.db.Omit("payload").Where("expired = ? AND (status = ? OR (status = ? AND provider_task_id <> ? AND deadline_at > ?))", false, "running", "unknown", "", time.Now().Unix()).Order("updated_at ASC, key ASC").Limit(asyncPollWorkers).Find(&tasks).Error
+	return tasks, err
+}
+
+func (m *AsyncManager) advanceAll(ctx context.Context, tasks []asyncTask) error {
 	var wg sync.WaitGroup
 	errorsOut := make(chan error, len(tasks))
 	for i := range tasks {
-		wg.Add(1)
-		go func(task asyncTask) {
-			defer wg.Done()
-			if err := m.advance(ctx, &task); err != nil {
-				errorsOut <- err
-			}
-		}(tasks[i])
+		wg.Go(func() { errorsOut <- m.advance(ctx, &tasks[i]) })
 	}
 	wg.Wait()
 	close(errorsOut)
 	for err := range errorsOut {
-		return err
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 func (m *AsyncManager) save(task *asyncTask) error {
-	// 终态只靠请求哈希保持幂等；提示词和参考图单条可达数 MB，留到过期会撑大任务库。
-	if task.Status == "succeeded" || task.Status == "failed" {
-		task.Payload = nil
-	}
 	task.UpdatedAt = time.Now().Unix()
+	if task.Status != "succeeded" && task.Status != "failed" {
+		// 参考图单条可达数 MB 且创建后不变，状态更新不重写它；查询时取的任务也没有带上它。
+		return m.db.Omit("payload").Save(task).Error
+	}
+	// 终态只靠请求哈希保持幂等；提示词和参考图留到过期会撑大任务库。
+	task.Payload = nil
 	return m.db.Save(task).Error
 }
 func (m *AsyncManager) fail(task *asyncTask, code string, unknown, retryable bool) error {

@@ -989,6 +989,65 @@ func TestAsyncStatusAndResultDoNotLoadStoredInputs(t *testing.T) {
 	}
 }
 
+// 出口带宽紧张时一次上传或下载要几十秒，期间已受理的任务仍须查到上游结果。
+func TestAsyncPollingContinuesWhileTransfersAreStuck(t *testing.T) {
+	submitting := make(chan struct{})
+	provider := &Kie{BaseURL: "https://kie.example", Client: &http.Client{Transport: testTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost {
+			close(submitting)
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}
+		body := `{"code":200,"data":{"taskId":"up-accepted","state":"success","resultJson":"{\"resultUrls\":[\"https://cdn.example/output.png\"]}"}}`
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}}
+	routes := map[string]Route{"kie": {AsyncProvider: provider, Token: "key", Models: map[string]bool{"gpt-image-2.5-flare": true}}}
+	manager, err := openAsyncManager(AsyncConfig{Enabled: true, DataDir: filepath.Join(t.TempDir(), "tasks"), Workers: 1, MaxPending: 4, TaskTimeoutSeconds: 3600, RetentionHours: 24}, routes, &http.Client{}, time.Millisecond)
+	require.NoError(t, err)
+	defer manager.Close()
+	_, problem := manager.create("kie", &AsyncRequest{JobID: "stuck", Model: "gpt-image-2.5-flare", Prompt: "猫", Size: "1:1", Resolution: "1k"})
+	require.Nil(t, problem)
+	manager.Start()
+	select {
+	case <-submitting:
+	case <-time.After(10 * time.Second):
+		t.Fatal("任务未提交")
+	}
+	now := time.Now().Unix()
+	require.NoError(t, manager.db.Create(&asyncTask{Key: asyncTaskKey("kie", "accepted"), JobID: "accepted", Route: "kie", Status: "running", ProviderTaskID: "up-accepted", CreatedAt: now, UpdatedAt: now, DeadlineAt: now + 3600}).Error)
+	require.Eventually(t, func() bool {
+		task, err := manager.get("kie", "accepted")
+		return err == nil && task.Status == "downloading"
+	}, 10*time.Second, 5*time.Millisecond)
+	stuck, err := manager.get("kie", "stuck")
+	require.NoError(t, err)
+	assert.Equal(t, "submitting", stuck.Status)
+}
+
+// 查询每隔几秒就有一次，不能每次都把数 MB 参考图读出来再写回去；参考图要留到终态才清。
+func TestAsyncPollingNeitherLoadsNorDropsStoredInputs(t *testing.T) {
+	provider := &Kie{BaseURL: "https://kie.example", Client: &http.Client{Transport: testTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"code":200,"data":{"taskId":"up","state":"generating"}}`))}, nil
+	})}}
+	manager, err := openAsyncManager(AsyncConfig{Enabled: true, DataDir: filepath.Join(t.TempDir(), "tasks"), Workers: 1, MaxPending: 2, TaskTimeoutSeconds: 3600, RetentionHours: 24}, map[string]Route{"kie": {AsyncProvider: provider}}, &http.Client{}, time.Millisecond)
+	require.NoError(t, err)
+	defer manager.Close()
+	manager.lastCleanup = time.Now()
+	const size = 4 << 20
+	key := asyncTaskKey("kie", "big")
+	require.NoError(t, manager.db.Create(&asyncTask{Key: key, JobID: "big", Route: "kie", Status: "running", ProviderTaskID: "up", Payload: make([]byte, size), DeadlineAt: time.Now().Add(time.Hour).Unix()}).Error)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	require.NoError(t, manager.runOnce(context.Background()))
+	runtime.ReadMemStats(&after)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(size))
+	task, err := manager.get("kie", "big")
+	require.NoError(t, err)
+	assert.Equal(t, "running", task.Status)
+	assert.NotZero(t, task.UpdatedAt)
+	assert.Len(t, storedPayload(t, manager, key), size)
+}
+
 func TestSunburstAndFlareAcceptEveryResolutionWithoutDiscardingOutputOptions(t *testing.T) {
 	for _, family := range []string{"sunburst", "flare"} {
 		for _, resolution := range []string{"1k", "2k", "4k"} {

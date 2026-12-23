@@ -98,7 +98,7 @@ APIMart 新接口直接传比例和原生档位，不使用旧同步接口的像
 
 ### 持久化、恢复与费用边界
 
-- 状态：`queued/submitting/running/downloading/succeeded/failed/unknown`。SQLite 使用 WAL + FULL 同步落盘，结果临时文件 fsync 后原子替换。systemd `StateDirectory` 提供持久目录；单机同一目录只允许一个进程持锁，异步 worker 数1–8，队列容量有界，独立于旧同步 slots。
+- 状态：`queued/submitting/running/downloading/succeeded/failed/unknown`。SQLite 使用 WAL + FULL 同步落盘，结果临时文件 fsync 后原子替换。systemd `StateDirectory` 提供持久目录；单机同一目录只允许一个进程持锁，异步 worker 数1–8，只管提交和下载；查询上游状态另有固定 8 个并发，不读参考图。队列容量有界，独立于旧同步 slots。
 - 服务上下文与 HTTP 请求分离，客户端退出不取消任务。进程重启后，有上游 ID 只查询原任务；`submitting` 而没有 ID 的崩溃窗口标为 `unknown`，不自动再提交。恢复 ID 无法确定时需要运营核查。
 - `retryable=true` **仅代表已确定没有创建上游生图任务**：队列满、参考图上传/下载暂不可用、提交前能力不支持、上游明确401/402/403/404/429拒绝且没有任务ID等。400/422参数拒绝不可切备用；5xx/读超时为未知提交。响应出现有效任务ID时，无论HTTP/code是否报错均保存该ID并只查询；无效非空ID也按未知提交处理。`unknown`、已受理失败、下载失败一律不能跨渠道重新生成。状态查询的 `retryable` 仅针对“创建新的生成尝试”，并不禁止继续查询原 ID。
 - 下载失败回到查询同一个上游 ID，可刷新临时结果 URL；永远不重新生成。任务最多跟踪24小时，到期未能确认则保留 `unknown`。任务进入 `succeeded/failed` 即清掉提示词与参考图；`unknown` 超过任务超时后不再推进，由每小时一次（启动时也跑一次）的清理分批清掉提示词与参考图，每批最多100条，不可恢复，任务行、状态、请求哈希和上游任务号保留，重发相同 ID 仍不生成；结果默认7天后清理；保留 ID、请求哈希和终态墓碑，过期后重发相同 ID 不生成第二次。需要备份状态目录，不能通过删库解决故障。
