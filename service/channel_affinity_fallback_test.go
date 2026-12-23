@@ -642,10 +642,10 @@ func TestLatePrimarySuccessDoesNotOverwriteAvoidOrFallbackBinding(t *testing.T) 
 	}
 }
 
-// 普通绑定比较写入全路径验证（内存与 miniredis 两种缓存）：
+// 普通绑定写入全路径验证（内存与 miniredis 两种缓存）：
 // 重试删绑、无快照新对话、同对话并发正常成功续期 TTL、避让放开后原渠道成功、过期降级/避让键仍在缓存时恢复写回主渠道，
 // 以及大渠道 ID / 软冷却关闭时保持无条件写。
-func TestConditionalNormalAffinityBindingAllPaths(t *testing.T) {
+func TestNormalAffinityBindingKeepsUnseenTemporaryAllPaths(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, backend := range []string{"memory", "redis"} {
 		t.Run(backend, func(t *testing.T) {
@@ -693,6 +693,18 @@ func TestConditionalNormalAffinityBindingAllPaths(t *testing.T) {
 			id, found = GetPreferredChannelByAffinity(newTworkSessionAffinityContext("/v1/responses", modelName, sNew), modelName, "default")
 			require.True(t, found)
 			assert.Equal(t, backup, id, "重试删绑后应能写入新渠道绑定")
+
+			// 2b. B 因上游拒绝这段对话删绑换备用，A 晚成功先写回主渠道 -> B 备用成功仍以自己为准，不留在拒绝它的渠道。
+			reqA := newTworkSessionAffinityContext("/v1/responses", modelName, sNew)
+			reqB := newTworkSessionAffinityContext("/v1/responses", modelName, sNew)
+			_, _ = GetPreferredChannelByAffinity(reqA, modelName, "default")
+			_, _ = GetPreferredChannelByAffinity(reqB, modelName, "default")
+			require.True(t, DeleteCurrentChannelAffinityBinding(reqB))
+			RecordChannelAffinity(reqA, primary)
+			RecordChannelAffinity(reqB, backup)
+			id, found = GetPreferredChannelByAffinity(newTworkSessionAffinityContext("/v1/responses", modelName, sNew), modelName, "default")
+			require.True(t, found)
+			assert.Equal(t, backup, id)
 
 			// 3. 同一对话并发正常成功（值相同）-> 照常续期 TTL。
 			sConc := fmt.Sprintf("s-conc-%s-%d", backend, time.Now().UnixNano())
@@ -777,7 +789,7 @@ func TestConditionalNormalAffinityBindingAllPaths(t *testing.T) {
 				wCheck, okWrite := affinityBindingValue(cProbe, expKey, backup, time.Hour)
 				require.True(t, okWrite)
 				assert.Equal(t, backup, wCheck.Value, "过期快照 ChannelID=0/Deadline=zero 不得误触发降级续绑")
-				assert.True(t, wCheck.Conditional && !wCheck.ExpectAbsent && wCheck.Expect == rawExpired)
+				assert.True(t, wCheck.KeepUnseenTemporary && !wCheck.ExpectAbsent && wCheck.Expect == rawExpired)
 
 				RecordChannelAffinity(cProbe, primary)
 				cAfter := newTworkSessionAffinityContext("/v1/responses", modelName, sExp)
@@ -790,12 +802,12 @@ func TestConditionalNormalAffinityBindingAllPaths(t *testing.T) {
 			cBig := newTworkSessionAffinityContext("/v1/responses", modelName, "big")
 			wBig, okBig := affinityBindingValue(cBig, "k", affinityDeadlineFactor, time.Hour)
 			require.True(t, okBig)
-			assert.False(t, wBig.Conditional, "渠道 ID >= affinityDeadlineFactor 保持无条件写")
+			assert.False(t, wBig.Conditional || wBig.KeepUnseenTemporary, "渠道 ID >= affinityDeadlineFactor 保持无条件写")
 
 			setupChannelSoftCooldownTest(t, false, 60)
 			wOff, okOff := affinityBindingValue(cBig, "k", primary, time.Hour)
 			require.True(t, okOff)
-			assert.False(t, wOff.Conditional, "软冷却关闭时保持无条件写")
+			assert.False(t, wOff.Conditional || wOff.KeepUnseenTemporary, "软冷却关闭时保持无条件写")
 		})
 	}
 }

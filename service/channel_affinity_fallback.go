@@ -35,6 +35,8 @@ const (
 	minFallbackBindingTTL = 3 * time.Second
 	// 降级相关的冷却读取单独计时：收尾时请求可能已断开，不能用请求 context。
 	affinityFallbackReadTimeout = 200 * time.Millisecond
+	// 普通绑定写入沿用亲和缓存原来的 2 秒超时（cachex 默认值）。
+	affinityBindingWriteTimeout = 2 * time.Second
 
 	ginKeyAffinityCoolingCandidates = "channel_affinity_cooling_candidates"
 	ginKeyAffinityBindingSnapshot   = "channel_affinity_binding_snapshot"
@@ -286,8 +288,8 @@ type affinityBindingWrite struct {
 	Conditional  bool
 	ExpectAbsent bool
 	Expect       int
-	// AllowAbsent 期望某个值时，键已不在也照写：普通绑定在长回复期间到期，成功后要能重新绑上。
-	AllowAbsent bool
+	// KeepUnseenTemporary 普通绑定用：只有当前值是本请求没看到过的临时绑定（避让标记或降级绑定，均为负数）才不写，其余照写。
+	KeepUnseenTemporary bool
 }
 
 // markAffinityBindingDeleted 本请求删掉了当前键的绑定（如亲和渠道在冷却），之后的降级写入按「没有绑定」做比较。
@@ -309,8 +311,7 @@ func expectedAffinityBinding(c *gin.Context, cacheKey string) (absent bool, raw 
 }
 
 // affinityBindingValue 写绑定前决定写什么、写多久；write=false 表示这次不写（不删现有绑定，免得误删并发请求刚写的新绑定）。
-// 软冷却启用且渠道 ID 未超限时，普通绑定与降级绑定都走比较写入（按选路时看到的快照或“不存在”做期望），
-// 防止较早开始的请求晚成功把并发写入的避让标记或降级绑定盖回主渠道；普通绑定期间到期仍可重新写；大渠道 ID 或软冷却关闭时保持无条件写。
+// 普通绑定照常覆盖，只是不盖掉本请求没看到过的避让标记或降级绑定：较早开始的请求晚成功不能让避让提前结束。
 func affinityBindingValue(c *gin.Context, cacheKey string, boundChannelID int, fullTTL time.Duration) (affinityBindingWrite, bool) {
 	plain := affinityBindingWrite{Value: boundChannelID, TTL: fullTTL}
 	if c == nil || boundChannelID <= 0 || boundChannelID >= affinityDeadlineFactor || !operation_setting.IsSoftFailureCooldownEnabled() {
@@ -326,7 +327,7 @@ func affinityBindingValue(c *gin.Context, cacheKey string, boundChannelID int, f
 	}
 	absent, raw := expectedAffinityBinding(c, cacheKey)
 	if !fallback {
-		return affinityBindingWrite{Value: boundChannelID, TTL: fullTTL, Conditional: true, ExpectAbsent: absent, Expect: raw, AllowAbsent: true}, true
+		return affinityBindingWrite{Value: boundChannelID, TTL: fullTTL, KeepUnseenTemporary: true, ExpectAbsent: absent, Expect: raw}, true
 	}
 	deadline = time.UnixMilli(deadline.UnixMilli()) // 绑定值存到毫秒，读写两边按同一个期限判断
 	remaining := deadline.Sub(now)
@@ -341,13 +342,21 @@ func affinityBindingValue(c *gin.Context, cacheKey string, boundChannelID int, f
 	return affinityBindingWrite{Value: encodeAffinityValue(boundChannelID, deadline), TTL: ttl, Conditional: true, ExpectAbsent: absent, Expect: raw}, true
 }
 
-// 比较写入：ARGV[1] 为空表示要求键不存在，否则要求当前值等于它（ARGV[4]=='1' 时键不存在也可以）；Redis 下一步完成，晚到的命令也按执行时的值判断。
+// 比较写入：ARGV[1] 为空表示要求键不存在，否则要求当前值等于它；Redis 下一步完成，晚到的命令也按执行时的值判断。
 const compareAndSetAffinityScript = `local current = redis.call('GET', KEYS[1])
-if (not current and (ARGV[1] == '' or ARGV[4] == '1')) or (current and current == ARGV[1]) then
+if (ARGV[1] == '' and not current) or (ARGV[1] ~= '' and current == ARGV[1]) then
   redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
   return 1
 end
 return 0`
+
+// 普通绑定写入：当前值是本请求没看到过的临时绑定（负数且不等于 ARGV[1]）才跳过，其余直接覆盖。
+const setAffinityKeepingTemporaryScript = `local current = redis.call('GET', KEYS[1])
+if current and string.sub(current, 1, 1) == '-' and current ~= ARGV[1] then
+  return 0
+end
+redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+return 1`
 
 // 内存缓存（单实例）下，绑定的写入与删除都过这把锁，比较写入才不会和普通写入、删绑交错。
 var affinityBindingWriteMu sync.Mutex
@@ -369,10 +378,14 @@ func lockAffinityBindingForMemory() func() {
 func writeAffinityBinding(cacheKey string, w affinityBindingWrite) (bool, error) {
 	cache := getChannelAffinityCache()
 	if affinityBindingUsesRedis() {
-		if !w.Conditional {
+		if !w.Conditional && !w.KeepUnseenTemporary {
 			return true, cache.SetWithTTL(cacheKey, w.Value, w.TTL)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), affinityFallbackReadTimeout)
+		script, timeout := compareAndSetAffinityScript, affinityFallbackReadTimeout
+		if w.KeepUnseenTemporary {
+			script, timeout = setAffinityKeepingTemporaryScript, affinityBindingWriteTimeout
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		ms := w.TTL.Milliseconds()
 		if ms <= 0 {
@@ -382,21 +395,21 @@ func writeAffinityBinding(cacheKey string, w affinityBindingWrite) (bool, error)
 		if !w.ExpectAbsent {
 			expect = strconv.Itoa(w.Expect)
 		}
-		allowAbsent := "0"
-		if w.AllowAbsent {
-			allowAbsent = "1"
-		}
-		n, err := common.RDB.Eval(ctx, compareAndSetAffinityScript, []string{cache.FullKey(cacheKey)},
-			expect, strconv.Itoa(w.Value), ms, allowAbsent).Int()
+		n, err := common.RDB.Eval(ctx, script, []string{cache.FullKey(cacheKey)},
+			expect, strconv.Itoa(w.Value), ms).Int()
 		return n == 1, err
 	}
 	defer lockAffinityBindingForMemory()()
-	if w.Conditional {
+	if w.Conditional || w.KeepUnseenTemporary {
 		current, found, err := cache.Get(cacheKey)
 		if err != nil {
 			return false, err
 		}
-		if found && (w.ExpectAbsent || current != w.Expect) || !found && !w.ExpectAbsent && !w.AllowAbsent {
+		seen := found && !w.ExpectAbsent && current == w.Expect
+		if w.KeepUnseenTemporary && found && current < 0 && !seen {
+			return false, nil
+		}
+		if w.Conditional && !seen && !(w.ExpectAbsent && !found) {
 			return false, nil
 		}
 	}
