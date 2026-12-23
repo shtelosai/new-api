@@ -486,10 +486,28 @@ func ListImageJobs(ctx context.Context, tokenID int, sessionID, cursor string) (
 	return jobs, err
 }
 
+// 每个令牌（即每个用户）同时在适配服务里等着提交给上游的对话生图数。适配服务不知道任务属于谁，
+// 只能先到先做，而上传参考图要排队；批量出图时多出来的留在本库，别人的新任务才不用等整批传完。
+// 已拿到上游任务号的不算，上游生成再慢也不压低单个用户的吞吐。几个 worker 同时提交时可能略微超出，不影响正确性。
+const imageJobMaxSubmittingPerToken = 4
+
 // ClaimImageJob 使用持久 CAS 租约，多实例/重启不会同时占有同一任务。
+// 到期任务里先领手上在做最少的令牌，一个用户批量出图时不会占满全部 worker。
 func ClaimImageJob(ctx context.Context, owner string, now, seconds int64) (*ImageJob, error) {
+	unfinished := []string{"queued", "submitting", "running", "downloading", "settling", "unknown"}
+	// 画布走另一套适配服务，提交即占满整个生成过程，不受此限；unknown 可能停留数天，计入会让该用户一直提交不了新图。
+	load := DB.Model(&ImageJob{}).
+		Select("token_id, SUM(CASE WHEN lease_until > ? THEN 1 ELSE 0 END) AS leased, SUM(CASE WHEN image_model = ? AND (status = ? OR (status = ? AND provider_task_id = ?)) THEN 1 ELSE 0 END) AS submitting", now, "", "submitting", "running", "").
+		Where("status IN ?", unfinished).
+		Group("token_id")
 	var jobs []ImageJob
-	if err := DB.WithContext(ctx).Where("status IN ? AND next_poll_at <= ? AND lease_until <= ?", []string{"queued", "submitting", "running", "downloading", "settling", "unknown"}, now, now).Order("next_poll_at ASC, created_at ASC").Limit(20).Find(&jobs).Error; err != nil {
+	if err := DB.WithContext(ctx).
+		Select("image_jobs.*").
+		Joins("JOIN (?) AS token_load ON token_load.token_id = image_jobs.token_id", load).
+		Where("image_jobs.status IN ? AND image_jobs.next_poll_at <= ? AND image_jobs.lease_until <= ?", unfinished, now, now).
+		Where("image_jobs.status <> ? OR image_jobs.image_model <> ? OR token_load.submitting < ?", "queued", "", imageJobMaxSubmittingPerToken).
+		Order("token_load.leased ASC, image_jobs.next_poll_at ASC, image_jobs.created_at ASC").
+		Limit(20).Find(&jobs).Error; err != nil {
 		return nil, err
 	}
 	for _, job := range jobs {

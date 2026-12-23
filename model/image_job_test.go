@@ -554,6 +554,114 @@ func TestImageJobLeasePicksUnpolledTasksBeforeOlderRunningTasks(t *testing.T) {
 	assert.Equal(t, newest.ID, claimed.ID)
 }
 
+func seedImageJobs(t *testing.T, tokenID int, prefix string, count int, fields ImageJob) []string {
+	t.Helper()
+	ids := make([]string, 0, count)
+	for i := range count {
+		job := fields
+		job.ClientRequestID = fmt.Sprintf("%s-%d", prefix, i)
+		job.ID, job.TokenID, job.ClientSessionID = ImageJobID(tokenID, job.ClientRequestID), tokenID, "s"
+		require.NoError(t, DB.Create(&job).Error)
+		ids = append(ids, job.ID)
+	}
+	return ids
+}
+
+// 一个用户的下载占着 worker 时，空出来的 worker 先给手上没有任务在做的用户，哪怕那个用户的任务来得更晚。
+func TestImageJobClaimServesTheLeastBusyTokenFirst(t *testing.T) {
+	a, b := imageJobFixture(t)
+	now := time.Now().Unix()
+	seedImageJobs(t, a.Id, "downloading", 3, ImageJob{Status: "downloading", CreatedAt: now - 900, LeaseOwner: "busy", LeaseUntil: now + 100})
+	seedImageJobs(t, a.Id, "due", 30, ImageJob{Status: "running", CreatedAt: now - 800, NextPollAt: now - 200})
+	late := seedImageJobs(t, b.Id, "late", 1, ImageJob{Status: "running", CreatedAt: now - 5, NextPollAt: now})[0]
+
+	claimed, err := ClaimImageJob(context.Background(), "worker", now, 60)
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	assert.Equal(t, late, claimed.ID)
+
+	// 别人没有到期任务时，批量用户照常用满剩下的 worker。
+	claimed, err = ClaimImageJob(context.Background(), "worker", now, 60)
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	assert.Equal(t, a.Id, claimed.TokenID)
+}
+
+func TestImageJobClaimHoldsBackQueuedTasksBeyondTheTokenLimit(t *testing.T) {
+	a, b := imageJobFixture(t)
+	now := time.Now().Unix()
+	claim := func() string {
+		job, err := ClaimImageJob(context.Background(), "worker", now, 60)
+		require.NoError(t, err)
+		if job == nil {
+			return ""
+		}
+		return job.ID
+	}
+	set := func(id string, fields map[string]any) {
+		require.NoError(t, DB.Model(&ImageJob{}).Where("id = ?", id).Updates(fields).Error)
+	}
+	// 上游正在生成的再多也不占名额。
+	seedImageJobs(t, a.Id, "generating", 30, ImageJob{Status: "running", ProviderTaskID: "up", CreatedAt: now - 900, NextPollAt: now + 60})
+	waiting := seedImageJobs(t, a.Id, "waiting", imageJobMaxSubmittingPerToken, ImageJob{Status: "running", CreatedAt: now - 800, NextPollAt: now + 60})
+	queued := seedImageJobs(t, a.Id, "queued", 3, ImageJob{Status: "queued", CreatedAt: now - 600})
+	assert.Empty(t, claim(), "到上限后不再提交新图")
+
+	other := seedImageJobs(t, b.Id, "other", 1, ImageJob{Status: "queued", CreatedAt: now})[0]
+	assert.Equal(t, other, claim(), "上限按用户算，不影响别人")
+	canvas := seedImageJobs(t, a.Id, "canvas", 1, ImageJob{Status: "queued", ImageModel: "gemini-3-pro-image", CreatedAt: now})[0]
+	assert.Equal(t, canvas, claim(), "画布走另一套适配服务，不受此限")
+
+	// 上限只挡新提交：在途任务的 worker 中断、租约过期后仍能接着做，且没腾出名额。
+	set(waiting[0], map[string]any{"status": "submitting", "lease_owner": "dead", "lease_until": now - 1, "next_poll_at": 0})
+	assert.Equal(t, waiting[0], claim())
+	assert.Empty(t, claim())
+
+	// 上游受理一张就补一张；结果未知可能停留数天，不占名额，否则该用户几天都出不了新图。
+	set(waiting[1], map[string]any{"provider_task_id": "up"})
+	assert.Contains(t, queued, claim())
+	set(waiting[2], map[string]any{"status": "unknown"})
+	assert.Contains(t, queued, claim())
+}
+
+// 多个实例同时领取：每个任务只归一个 worker，两个用户的任务都领完。
+func TestImageJobConcurrentClaimsNeverShareATask(t *testing.T) {
+	a, b := imageJobFixture(t)
+	now := time.Now().Unix()
+	seedImageJobs(t, a.Id, "batch", 40, ImageJob{Status: "running", CreatedAt: now - 900, NextPollAt: now - 100})
+	seedImageJobs(t, b.Id, "single", 3, ImageJob{Status: "queued", CreatedAt: now})
+	var mu sync.Mutex
+	owners := map[string][]string{}
+	var failures []error
+	var wg sync.WaitGroup
+	for worker := range 8 {
+		wg.Go(func() {
+			owner := fmt.Sprintf("worker-%d", worker)
+			// 落空一轮只说明候选刚被别人领走，全部领完才停。
+			for {
+				job, err := ClaimImageJob(context.Background(), owner, now, 60)
+				mu.Lock()
+				if err != nil {
+					failures = append(failures, err)
+				} else if job != nil {
+					owners[job.ID] = append(owners[job.ID], job.LeaseOwner)
+				}
+				done := err != nil || len(owners) == 43
+				mu.Unlock()
+				if done {
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	require.Empty(t, failures)
+	require.Len(t, owners, 43)
+	for id, claimedBy := range owners {
+		assert.Len(t, claimedBy, 1, id)
+	}
+}
+
 func TestImageJobSunburstPreferredAtEveryResolutionWithAuthorizedFlareFallback(t *testing.T) {
 	for _, resolution := range []string{"1k", "2k", "4k"} {
 		t.Run(resolution, func(t *testing.T) {
