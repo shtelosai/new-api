@@ -251,6 +251,21 @@ func TestFailureClassificationCategories(t *testing.T) {
 				wantCongestion:  true,
 			},
 			{
+				name:            "HTTP 400 invalid_request_error + code=404 保持基线不算渠道故障",
+				err:             upstream(http.StatusBadRequest, "invalid_request_error", "404", "resource not found"),
+				wantChannelSide: false,
+			},
+			{
+				name:            "HTTP 400 invalid_request_error + code=429 保持基线不算渠道故障",
+				err:             upstream(http.StatusBadRequest, "invalid_request_error", "429", "bad request 429"),
+				wantChannelSide: false,
+			},
+			{
+				name:            "HTTP 400 invalid_request_error + rate_limit_exceeded 保持基线不算渠道故障",
+				err:             upstream(http.StatusBadRequest, "invalid_request_error", "rate_limit_exceeded", "bad request rate limit"),
+				wantChannelSide: false,
+			},
+			{
 				name:            "普通 invalid_request_error 400 不算渠道故障",
 				err:             upstream(http.StatusBadRequest, "invalid_request_error", "", "messages: field required"),
 				wantChannelSide: false,

@@ -676,6 +676,15 @@ func TestStreamBreakBillingRecordsSingleConsumeWithExpectedUsage(t *testing.T) {
 		require.Len(t, logs, 1, "断流一次只应记一条消费日志")
 		assert.Equal(t, 12, logs[0].PromptTokens)
 		assert.Equal(t, 7, logs[0].CompletionTokens)
+
+		var other map[string]interface{}
+		require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
+		adminInfo, ok := other["admin_info"].(map[string]interface{})
+		require.True(t, ok, "消费日志应含 admin_info")
+		sc, ok := adminInfo["soft_cooldown"].(map[string]interface{})
+		require.True(t, ok, "Chat 断流消费日志应含 admin_info.soft_cooldown")
+		assert.Equal(t, "transient", sc["reason_class"])
+		assert.Equal(t, false, sc["applied"])
 	})
 
 	t.Run("responses", func(t *testing.T) {
@@ -701,6 +710,238 @@ func TestStreamBreakBillingRecordsSingleConsumeWithExpectedUsage(t *testing.T) {
 		assert.Equal(t, 15, logs[0].PromptTokens)
 		assert.Equal(t, 9, logs[0].CompletionTokens)
 	})
+}
+
+// onErrorFrameWriter 在客户端刚收到断流错误帧的那一刻立即触发回调（模拟客户端收到错误立刻续发或断开）。
+type onErrorFrameWriter struct {
+	*httptest.ResponseRecorder
+	needle string
+	fired  bool
+	onHit  func()
+}
+
+func (w *onErrorFrameWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(p)
+	if !w.fired && strings.Contains(w.ResponseRecorder.Body.String(), w.needle) {
+		w.fired = true
+		if w.onHit != nil {
+			w.onHit()
+		}
+	}
+	return n, err
+}
+
+func (e *cooldownPolicyEnv) newProtocolRequest(ctx context.Context, proto, session string, stream bool) *http.Request {
+	switch proto {
+	case "responses":
+		body := fmt.Sprintf(`{"model":%q,"input":"hello","store":false,"prompt_cache_key":%q,"stream":%t}`, e.modelName, session, stream)
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range map[string]string{
+			"X-Twork-Client-Version":      "4.0.0",
+			"X-Twork-Client-Capabilities": "model-routes-v3",
+			"X-Twork-Route-Mode":          "model",
+			"X-Twork-Agent-Runtime":       "pi",
+			"X-Twork-Wire-Api":            "responses",
+		} {
+			req.Header.Set(k, v)
+		}
+		return req
+	case "claude":
+		body := fmt.Sprintf(`{"model":%q,"max_tokens":64,"stream":%t,"metadata":{"user_id":%q},"messages":[{"role":"user","content":"hello"}]}`, e.modelName, stream, session)
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		return req
+	default:
+		body := fmt.Sprintf(`{"model":%q,"user":%q,"stream":%t,"messages":[{"role":"user","content":"hello"}]}`, e.modelName, session, stream)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		return req
+	}
+}
+
+// 断流错误帧写出给客户端之前，故障计数与避让标记必须已落盘：
+// ① 客户端刚看到错误帧立即续发同一对话 → 必须走备用；
+// ② 客户端刚看到错误帧立即断开（context 取消）→ 故障仍已计数、避让仍生效，且只计一次。
+// 覆盖 Chat 流内报错、Chat 直接断开、Responses、Claude。
+func TestStreamBreakAvoidAndCountReadyBeforeErrorFrameReachesClient(t *testing.T) {
+	type breakCase struct {
+		name        string
+		proto       string
+		setup       func(env *cooldownPolicyEnv)
+		writeOK     func(w http.ResponseWriter, text string)
+		writeBroken func(w http.ResponseWriter)
+		errNeedle   string
+	}
+	cases := []breakCase{
+		{
+			name:    "chat_in_stream_error",
+			proto:   "chat",
+			writeOK: writeOpenAIChatOK,
+			writeBroken: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n"+
+					"data: {\"error\":{\"message\":\"upstream dropped\",\"type\":\"server_error\"}}\n\n")
+			},
+			errNeedle: "upstream dropped",
+		},
+		{
+			name:    "chat_direct_break",
+			proto:   "chat",
+			writeOK: writeOpenAIChatOK,
+			writeBroken: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n"+
+					"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"又一段\"}}]}\n\n")
+			},
+			errNeedle: "upstream_stream_error",
+		},
+		{
+			name:    "responses_failed",
+			proto:   "responses",
+			setup:   func(env *cooldownPolicyEnv) { env.enableTworkResponses() },
+			writeOK: writeResponsesStreamOK,
+			writeBroken: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"写了一半\"}\n\n"+
+					`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"upstream dropped"}}}`+"\n\n")
+			},
+			errNeedle: `"type":"error"`,
+		},
+		{
+			name:    "claude_in_stream_error",
+			proto:   "claude",
+			setup:   func(env *cooldownPolicyEnv) { env.enableAnthropicChannels() },
+			writeOK: writeClaudeStreamOK,
+			writeBroken: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "event: message_start\n"+
+					`data: {"type":"message_start","message":{"id":"msg_half","type":"message","role":"assistant","model":"claude-test","content":[],"stop_reason":null,"usage":{"input_tokens":5,"output_tokens":1}}}`+"\n\n"+
+					"event: content_block_start\n"+
+					`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`+"\n\n"+
+					"event: content_block_delta\n"+
+					`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"写了一半"}}`+"\n\n"+
+					"event: error\n"+
+					`data: {"type":"error","error":{"type":"api_error","message":"upstream dropped"}}`+"\n\n")
+			},
+			errNeedle: `"type":"error"`,
+		},
+	}
+
+	sendNormal := func(env *cooldownPolicyEnv, proto, session string) *httptest.ResponseRecorder {
+		req := env.newProtocolRequest(context.Background(), proto, session, proto != "chat")
+		w := httptest.NewRecorder()
+		env.router.ServeHTTP(w, req)
+		return w
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"/immediate_retry_on_error_frame", func(t *testing.T) {
+			env := newCooldownPolicyEnv(t, "errframe-retry-"+tc.name, 2, 5, false)
+			if tc.setup != nil {
+				tc.setup(env)
+			}
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "主渠道回复") })
+			env.setBackup(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "备用渠道回复") })
+
+			// 先建立主渠道粘性。
+			require.Equal(t, http.StatusOK, sendNormal(env, tc.proto, "conv-imm").Code)
+			require.Equal(t, []string{"primary"}, env.takeHits())
+
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
+			var retryHits []string
+			var retryCode int
+			w := &onErrorFrameWriter{
+				ResponseRecorder: httptest.NewRecorder(),
+				needle:           tc.errNeedle,
+				onHit: func() {
+					// 客户端刚看到错误帧的瞬间立即续发同一对话：清空第一条的 hit，只看续发命中的渠道。
+					_ = env.takeHits()
+					w2 := sendNormal(env, tc.proto, "conv-imm")
+					retryCode = w2.Code
+					retryHits = env.takeHits()
+				},
+			}
+			env.router.ServeHTTP(w, env.newProtocolRequest(context.Background(), tc.proto, "conv-imm", true))
+
+			require.True(t, w.fired, "应观测到断流错误帧写出")
+			assert.Equal(t, http.StatusOK, retryCode)
+			assert.Equal(t, []string{"backup"}, retryHits, "看到错误帧瞬间续发同一对话必须已写好避让并走备用")
+		})
+
+		t.Run(tc.name+"/client_disconnect_on_error_frame_counts_once_and_avoids", func(t *testing.T) {
+			// 子验证 A：读到错误帧立刻取消 context -> 避让生效 + 故障已计数（3 秒后再断流即冷却）。
+			env := newCooldownPolicyEnv(t, "errframe-cancel-cool-"+tc.name, 2, 5, false)
+			if tc.setup != nil {
+				tc.setup(env)
+			}
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "主渠道回复") })
+			env.setBackup(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "备用渠道回复") })
+			require.Equal(t, http.StatusOK, sendNormal(env, tc.proto, "conv-cancel-err").Code)
+			require.Equal(t, []string{"primary"}, env.takeHits())
+
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
+			reqCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			w := &onErrorFrameWriter{
+				ResponseRecorder: httptest.NewRecorder(),
+				needle:           tc.errNeedle,
+				onHit:            cancel,
+			}
+			env.router.ServeHTTP(w, env.newProtocolRequest(reqCtx, tc.proto, "conv-cancel-err", true))
+			require.True(t, w.fired, "应观测到断流错误帧写出")
+			require.Error(t, reqCtx.Err(), "客户端应在看到错误帧时立即取消")
+			assert.Equal(t, []string{"primary"}, env.takeHits())
+
+			_, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
+			assert.False(t, cooling, "单次断流不应立即冷却")
+
+			// 同一对话下一轮仍走备用（避让已生效）。
+			wNext := sendNormal(env, tc.proto, "conv-cancel-err")
+			require.Equal(t, http.StatusOK, wNext.Code)
+			assert.Equal(t, []string{"backup"}, env.takeHits(), "客户端收到错误帧立刻断开后，避让仍必须生效")
+
+			// 3 秒后另一对话在主渠道再次断流 -> 证明前面那次断流已经计入观测窗口，现在触发冷却。
+			env.clock.Advance(3 * time.Second)
+			env.router.ServeHTTP(httptest.NewRecorder(), env.newProtocolRequest(context.Background(), tc.proto, "conv-second-drop", true))
+			_, cooling = service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
+			assert.True(t, cooling, "读到错误帧就断开的断流必须已计数，3 秒后再断流应冷却渠道")
+
+			// 子验证 B：证明只计了一次（不是两次）——1 次成功即可抵消归零，3 秒后再断流不冷却。
+			env2 := newCooldownPolicyEnv(t, "errframe-cancel-once-"+tc.name, 2, 5, false)
+			if tc.setup != nil {
+				tc.setup(env2)
+			}
+			env2.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
+			env2.setBackup(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "备用渠道回复") })
+			reqCtx2, cancel2 := context.WithCancel(context.Background())
+			defer cancel2()
+			wOnce := &onErrorFrameWriter{
+				ResponseRecorder: httptest.NewRecorder(),
+				needle:           tc.errNeedle,
+				onHit:            cancel2,
+			}
+			env2.router.ServeHTTP(wOnce, env2.newProtocolRequest(reqCtx2, tc.proto, "conv-once", true))
+			require.True(t, wOnce.fired)
+			require.Equal(t, []string{"primary"}, env2.takeHits())
+
+			// 1 秒后用另一条对话在主渠道成功 1 次：若前面只计了 1 次则归零；若误计 2 次则剩余 1 次会导致下方冷却。
+			env2.clock.Advance(1 * time.Second)
+			env2.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "主渠道回复") })
+			require.Equal(t, http.StatusOK, sendNormal(env2, tc.proto, "conv-clear-once").Code)
+			require.Equal(t, []string{"primary"}, env2.takeHits())
+
+			env2.clock.Advance(3 * time.Second)
+			env2.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
+			env2.router.ServeHTTP(httptest.NewRecorder(), env2.newProtocolRequest(context.Background(), tc.proto, "conv-after-clear", true))
+			_, cooling = service.GetChannelSoftCooldown(nil, env2.channels[0].Id, env2.modelName)
+			assert.False(t, cooling, "单次断流只能计数一次，1 次成功后 3 秒再断流不得冷却")
+		})
+	}
 }
 
 // ⑩ 避让不占用原渠道的恢复试探名额（经真实 Relay+Distribute 路由，覆盖内存与 miniredis）。

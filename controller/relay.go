@@ -77,12 +77,11 @@ func resetAttemptStreamState(c *gin.Context) {
 	for _, key := range []constant.ContextKey{
 		constant.ContextKeyClaudeStreamGateActive, constant.ContextKeyClaudeStreamCommitted,
 		constant.ContextKeyOpenAIStreamGateActive, constant.ContextKeyOpenAIStreamCommitted,
-		constant.ContextKeyTworkResponsesStreamCommitted,
+		constant.ContextKeyTworkResponsesStreamCommitted, constant.ContextKeyUpstreamFailedAfterCommit,
 		constant.ContextKeyEmbeddingResponseComplete,
 	} {
 		common.SetContextKey(c, key, false)
 	}
-	common.SetContextKey(c, constant.ContextKeyUpstreamFailedAfterCommit, nil)
 }
 
 // relayOutputCommitted 判断是否已经把实际回复写给了客户端；只发过心跳或缓冲中的流不算，还能换渠道。
@@ -417,6 +416,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		// 每次尝试只看自己的流状态：上一次没写出回复才会走到这里，它留下的闸门标记不能影响这次。
 		resetAttemptStreamState(c)
 		attemptStart := service.CooldownNow()
+		attemptChannel := channel
+		common.SetContextKey(c, constant.ContextKeyOnUpstreamFailedAfterCommit, func(upstreamErr *types.NewAPIError) {
+			if !useSoftFailureCooldown || relayRequestContextDone(c) {
+				return
+			}
+			strikes := recordChannelSoftCooldownForRelay(c, relayFormat, relayInfo, attemptChannel.Id, relayInfo.OriginModelName, upstreamErr)
+			disableChannelModelAfterFailure(c, attemptChannel, relayInfo.OriginModelName,
+				types.NewOpenAIError(errors.New("upstream stream failed after output"), types.ErrorCodeBadResponse, http.StatusBadGateway), strikes)
+		})
 
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime:
@@ -431,13 +439,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		if newAPIError == nil {
 			relayInfo.LastError = nil
-			failedAfterCommitErr, _ := common.GetContextKeyType[*types.NewAPIError](c, constant.ContextKeyUpstreamFailedAfterCommit)
-			failedAfterCommit := failedAfterCommitErr != nil
-			if failedAfterCommit && useSoftFailureCooldown && !relayRequestContextDone(c) {
-				strikes := recordChannelSoftCooldownForRelay(c, relayFormat, relayInfo, channel.Id, relayInfo.OriginModelName, failedAfterCommitErr)
-				disableChannelModelAfterFailure(c, channel, relayInfo.OriginModelName,
-					types.NewOpenAIError(errors.New("upstream stream failed after output"), types.ErrorCodeBadResponse, http.StatusBadGateway), strikes)
-			}
+			failedAfterCommit := common.GetContextKeyBool(c, constant.ContextKeyUpstreamFailedAfterCommit)
 			if !failedAfterCommit && relayUpstreamFinished(c, relayInfo) {
 				common.SetContextKey(c, constant.ContextKeyTworkRelaySucceeded, true)
 				if useSoftFailureCooldown {

@@ -210,8 +210,9 @@ func IsChannelSideFailure(err *types.NewAPIError) bool {
 	if containsAnyModelHealthFragment(text, requestSpecificFailureFragments) {
 		return false
 	}
-	// 渠道鉴权失败、没开通该模型或明确限流/数字码：有的上游用 400 或 invalid_request_error 包裹，仍算渠道问题。
-	if hasHardChannelMarker(errType, errCode) || hasImmediateCooldownCode(err) {
+	// 渠道鉴权失败、没开通该模型：有的上游用 400 回，也是渠道的问题。
+	// 流内错误常被包成 5xx：若带明确限流/数字码，即使 type=invalid_request_error 仍算渠道故障；HTTP 400 保持基线行为。
+	if hasHardChannelMarker(errType, errCode) || (err.StatusCode >= http.StatusInternalServerError && hasImmediateCooldownCode(err)) {
 		return true
 	}
 	switch err.StatusCode {

@@ -116,6 +116,7 @@ func useMiniRedisForCooldownPolicyTest(t *testing.T) (*miniredis.Miniredis, *con
 	common.RDB, common.RedisEnabled = rdb, true
 	service.ResetSoftCooldownAndAffinityCachesForTest()
 	t.Cleanup(func() {
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 3*time.Second, 10*time.Millisecond)
 		common.RDB, common.RedisEnabled = origRDB, origEnabled
 		service.ResetSoftCooldownAndAffinityCachesForTest()
 		_ = rdb.Close()

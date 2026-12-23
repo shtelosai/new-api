@@ -1162,6 +1162,7 @@ def send_stream_request(
     timeout: float = 45.0,
     expect_complete: bool = True,
     abort_after_text_chunks: int | None = None,
+    close_on_error_event: bool = False,
 ):
     raw, req_hash, req_bytes = factory.make_request(protocol, session_id, req_nonce, size_tier, output_chunks)
     upstream.register_expected(req_nonce, protocol, req_hash)
@@ -1249,9 +1250,13 @@ def send_stream_request(
                         terminal_count += 1
                     elif ev_type in ("error", "response.failed"):
                         error_events.append(ev)
+                        if close_on_error_event:
+                            break
                 elif protocol == "chat":
                     if "error" in ev:
                         error_events.append(ev)
+                        if close_on_error_event:
+                            break
                         continue
                     choices = ev.get("choices") or []
                     if choices:
@@ -1287,6 +1292,8 @@ def send_stream_request(
                         terminal_count += 1
                     elif ev_type == "error":
                         error_events.append(ev)
+                        if close_on_error_event:
+                            break
 
                 if abort_after_text_chunks is not None and len(text_parts) >= abort_after_text_chunks:
                     aborted_by_client = True
@@ -1703,7 +1710,11 @@ def run_suite(
 
                 n_drop = next_nonce(f"e_drop_{proto}")
                 upstream.set_request_rule(n_drop, pri, drop_mode)
-                r_drop = send_stream_request(cluster, upstream, factory, proto, f"sess-e-{proto}", n_drop, "0.5MB", 225, expect_complete=False)
+                # 读到错误事件即立刻关闭连接并续发同一对话，不等 EOF
+                r_drop = send_stream_request(
+                    cluster, upstream, factory, proto, f"sess-e-{proto}", n_drop,
+                    "0.5MB", 225, expect_complete=False, close_on_error_event=True,
+                )
 
                 # 断流后立即续发，不先 sleep：同一对话走备用（降级绑定从备用成功起 60 秒）；另一对话仍走主渠道（无渠道冷却，且该成功会抵消观测计数）
                 r_next_same = send_stream_request(cluster, upstream, factory, proto, f"sess-e-{proto}", next_nonce(f"e_next_{proto}"), "0.5MB", 225)
@@ -1785,6 +1796,7 @@ def run_suite(
 
                 no_retry = d["drop_calls"] == [pri]
                 got_partial = d["drop_text_chunks_received"] > 0
+                saw_error_event = d["drop_error_events_count"] >= 1
                 billed_once = d["drop_consume_logs_count"] == 1 and d["drop_consume_logs"][0][0] == pri and d["drop_consume_logs"][0][2] > 0
                 same_went_backup = d["next_same_calls"] == [bak] and d["next_same_status"] == 200 and d["next_same_integrity_ok"]
                 other_stayed_primary = d["next_other_calls"] == [pri] and d["next_other_status"] == 200 and d["next_other_integrity_ok"]
@@ -1794,7 +1806,7 @@ def run_suite(
                 if proto == "claude":
                     # Claude 断流结算次数断言不超过 1：0 次仍记 known_issue，1 次须渠道与额度正确，>=2 次算失败。
                     claude_billing_ok = (d["drop_consume_logs_count"] == 0) or billed_once
-                    d["passed"] = (d["init_ok"] and no_retry and got_partial and claude_billing_ok and same_went_backup and other_stayed_primary and recovered) if assert_mode else None
+                    d["passed"] = (d["init_ok"] and no_retry and got_partial and saw_error_event and claude_billing_ok and same_went_backup and other_stayed_primary and recovered) if assert_mode else None
                     if d["drop_consume_logs_count"] == 0:
                         issue_msg = "Claude 已输出正文后流内报错断流未按实际用量写入消费日志（consume_logs=0；已知旧问题，不计入 passed）"
                         d["known_issue"] = issue_msg
@@ -1806,7 +1818,7 @@ def run_suite(
                             "evidence": dict(d),
                         })
                 else:
-                    d["passed"] = (d["init_ok"] and no_retry and got_partial and billed_once and same_went_backup and other_stayed_primary and recovered) if assert_mode else None
+                    d["passed"] = (d["init_ok"] and no_retry and got_partial and saw_error_event and billed_once and same_went_backup and other_stayed_primary and recovered) if assert_mode else None
                     if assert_mode and not billed_once:
                         product_findings.append({
                             "scenario": f"E ({proto})",
