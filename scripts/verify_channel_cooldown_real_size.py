@@ -600,8 +600,9 @@ class SyntheticUpstream:
                     exp = upstream.expected_req_hashes.get(nonce)
                     mode = upstream.request_rules.get(nonce, {}).get(channel_id)
                     if mode is None:
-                        ch_mode = upstream.channel_modes.get(channel_id, "ok")
-                        mode = ch_mode(channel_id, meta) if callable(ch_mode) else ch_mode
+                        mode = upstream.channel_modes.get(channel_id, "ok")
+                if callable(mode):  # 可能要等并行的另一条请求，不能拿着锁
+                    mode = mode(channel_id, meta)
 
                 if exp is not None:
                     exp_proto, exp_hash = exp
@@ -1687,12 +1688,12 @@ def run_suite(
             }
 
         # ------------------------------------------------------------------
-        # 场景 E：断流（输出一半断开）—— Responses、Chat、Claude 各一次
-        # 新规则：单次断流不冷却渠道，仅断流对话下一轮走备用，另一对话仍走主渠道；60 秒后断流对话回主渠道。
+        # 场景 E：单次断流（输出一半断开）—— Responses、Chat、Claude 各一次
+        # 新规则：单次偶发断流不冷却渠道，且同一对话下一轮仍留在主渠道复用缓存，另一对话也走主渠道，断流那条仍只结算一次；不再需要 60 秒等待。
         # Claude 已知旧问题（报错不结算、EOF 认不出）记入 known_issue 诊断，不计入 passed。
         # ------------------------------------------------------------------
         if "E" in scenarios:
-            print(f"[{tag}] 运行场景 E: Responses / Chat / Claude 单次断流不冷却 + 合并 60s 回主...", flush=True)
+            print(f"[{tag}] 运行场景 E: Responses / Chat / Claude 单次断流留原渠道且不冷却...", flush=True)
             upstream.reset_modes()
             rcli.cmd("FLUSHDB")
             proto_specs = [
@@ -1701,7 +1702,6 @@ def run_suite(
                 ("claude", CLAUDE_MODEL, 321, 322, "half_drop_error"),
             ]
             e_data = {}
-            t_last_fallback_done = None
             for proto, model_name, pri, bak, drop_mode in proto_specs:
                 # 预热粘性
                 r_init = send_stream_request(cluster, upstream, factory, proto, f"sess-e-{proto}", next_nonce(f"e_init_{proto}"), "0.5MB", 225)
@@ -1716,9 +1716,8 @@ def run_suite(
                     "0.5MB", 225, expect_complete=False, close_on_error_event=True,
                 )
 
-                # 断流后立即续发，不先 sleep：同一对话走备用（降级绑定从备用成功起 60 秒）；另一对话仍走主渠道（无渠道冷却，且该成功会抵消观测计数）
+                # 首断后立即续发：同一对话下一轮仍留在主渠道，另一对话也走主渠道（无渠道冷却，且成功抵消观测计数）
                 r_next_same = send_stream_request(cluster, upstream, factory, proto, f"sess-e-{proto}", next_nonce(f"e_next_{proto}"), "0.5MB", 225)
-                t_last_fallback_done = time.monotonic()
                 r_next_other = send_stream_request(cluster, upstream, factory, proto, f"sess-e-{proto}-other", next_nonce(f"e_onext_{proto}"), "0.5MB", 225)
 
                 # 消费日志在续发之后再轮询核对，按请求号（回退按渠道排除续发请求号）区分断流那条
@@ -1770,35 +1769,13 @@ def run_suite(
                     "backup": bak,
                 }
 
-            # 三种协议合并在同一次 60 秒等待里（自最后一条备用成功起 62 秒）
-            if assert_mode and t_last_fallback_done is not None:
-                wait_s = max(0.0, (t_last_fallback_done + 62.0) - time.monotonic())
-                print(f"[{tag}] 场景 E 合并等待三协议真实 60s 降级回主（{wait_s:.1f}s）...", flush=True)
-                time.sleep(wait_s)
-
             for proto, model_name, pri, bak, _ in proto_specs:
                 d = e_data[proto]
-                if assert_mode:
-                    r_rec = send_stream_request(cluster, upstream, factory, proto, f"sess-e-{proto}", next_nonce(f"e_rec_{proto}"), "0.5MB", 225)
-                    r_rec2 = send_stream_request(cluster, upstream, factory, proto, f"sess-e-{proto}-other", next_nonce(f"e_rec2_{proto}"), "0.5MB", 225)
-                    d["after_60s_calls"] = [r_rec["calls"], r_rec2["calls"]]
-                    d["after_60s_statuses"] = [r_rec["status"], r_rec2["status"]]
-                    d["after_60s_integrity_ok"] = [r_rec["integrity_ok"], r_rec2["integrity_ok"]]
-                    recovered = (
-                        r_rec["calls"] == [pri] and r_rec["status"] == 200 and r_rec["integrity_ok"]
-                        and r_rec2["calls"] == [pri] and r_rec2["status"] == 200 and r_rec2["integrity_ok"]
-                    )
-                else:
-                    d["after_60s_calls"] = None
-                    d["after_60s_statuses"] = None
-                    d["after_60s_integrity_ok"] = None
-                    recovered = None
-
                 no_retry = d["drop_calls"] == [pri]
                 got_partial = d["drop_text_chunks_received"] > 0
                 saw_error_event = d["drop_error_events_count"] >= 1
                 billed_once = d["drop_consume_logs_count"] == 1 and d["drop_consume_logs"][0][0] == pri and d["drop_consume_logs"][0][2] > 0
-                same_went_backup = d["next_same_calls"] == [bak] and d["next_same_status"] == 200 and d["next_same_integrity_ok"]
+                same_stayed_primary = d["next_same_calls"] == [pri] and d["next_same_status"] == 200 and d["next_same_integrity_ok"]
                 other_stayed_primary = d["next_other_calls"] == [pri] and d["next_other_status"] == 200 and d["next_other_integrity_ok"]
                 d["billed_once"] = billed_once
                 d["known_issue"] = None
@@ -1806,7 +1783,7 @@ def run_suite(
                 if proto == "claude":
                     # Claude 断流结算次数断言不超过 1：0 次仍记 known_issue，1 次须渠道与额度正确，>=2 次算失败。
                     claude_billing_ok = (d["drop_consume_logs_count"] == 0) or billed_once
-                    d["passed"] = (d["init_ok"] and no_retry and got_partial and saw_error_event and claude_billing_ok and same_went_backup and other_stayed_primary and recovered) if assert_mode else None
+                    d["passed"] = (d["init_ok"] and no_retry and got_partial and saw_error_event and claude_billing_ok and same_stayed_primary and other_stayed_primary) if assert_mode else None
                     if d["drop_consume_logs_count"] == 0:
                         issue_msg = "Claude 已输出正文后流内报错断流未按实际用量写入消费日志（consume_logs=0；已知旧问题，不计入 passed）"
                         d["known_issue"] = issue_msg
@@ -1818,7 +1795,7 @@ def run_suite(
                             "evidence": dict(d),
                         })
                 else:
-                    d["passed"] = (d["init_ok"] and no_retry and got_partial and saw_error_event and billed_once and same_went_backup and other_stayed_primary and recovered) if assert_mode else None
+                    d["passed"] = (d["init_ok"] and no_retry and got_partial and saw_error_event and billed_once and same_stayed_primary and other_stayed_primary) if assert_mode else None
                     if assert_mode and not billed_once:
                         product_findings.append({
                             "scenario": f"E ({proto})",
@@ -1826,37 +1803,45 @@ def run_suite(
                             "evidence": dict(d),
                         })
 
-            # 补充诊断：Claude 输出一半直接 EOF（无 event: error 且无 message_stop），记入 known_issue，不计入 passed
-            n_ceof = next_nonce("e_claude_eof")
-            upstream.set_request_rule(n_ceof, 321, "half_drop_eof")
-            r_ceof = send_stream_request(cluster, upstream, factory, "claude", "sess-e-claude-eof", n_ceof, "0.5MB", 225, expect_complete=False)
+            # 补充诊断：Claude 输出一半直接 EOF（无 event: error 且无 message_stop）连断两次仍认不出，记入 known_issue，不计入 passed
+            n_ceof1 = next_nonce("e_claude_eof_1")
+            upstream.set_request_rule(n_ceof1, 321, "half_drop_eof")
+            r_ceof1 = send_stream_request(cluster, upstream, factory, "claude", "sess-e-claude-eof", n_ceof1, "0.5MB", 225, expect_complete=False)
+            r_ceof_mid = send_stream_request(cluster, upstream, factory, "claude", "sess-e-claude-eof-other", next_nonce("e_claude_eof_mid"), "0.5MB", 225)
+            n_ceof2 = next_nonce("e_claude_eof_2")
+            upstream.set_request_rule(n_ceof2, 321, "half_drop_eof")
+            r_ceof2 = send_stream_request(cluster, upstream, factory, "claude", "sess-e-claude-eof", n_ceof2, "0.5MB", 225, expect_complete=False)
             r_ceof_same = send_stream_request(cluster, upstream, factory, "claude", "sess-e-claude-eof", next_nonce("e_claude_eof_same"), "0.5MB", 225)
             r_ceof_other = send_stream_request(cluster, upstream, factory, "claude", "sess-e-claude-eof-other", next_nonce("e_claude_eof_other"), "0.5MB", 225)
             ceof_recognized = r_ceof_same["calls"] == [322]
             ceof_diag = {
-                "drop_calls": r_ceof["calls"],
+                "drop1_calls": r_ceof1["calls"],
+                "mid_other_calls": r_ceof_mid["calls"],
+                "drop2_calls": r_ceof2["calls"],
                 "next_same_calls": r_ceof_same["calls"],
                 "next_other_calls": r_ceof_other["calls"],
                 "degraded_same_on_premature_eof": ceof_recognized,
                 "known_issue": None,
             }
             if not ceof_recognized:
-                ceof_msg = "Claude 上游输出一半直接 EOF（无 message_stop 且无 error 事件）时网关未判定断流，同一对话未切备用 322（已知旧问题，不计入 passed）"
+                ceof_msg = "Claude 上游输出一半直接 EOF（无 message_stop 且无 error 事件）连断两次时网关仍未判定断流，同一对话未切备用 322（已知旧问题，不计入 passed）"
                 ceof_diag["known_issue"] = ceof_msg
                 known_issues.append({"scenario": "E (claude premature EOF diagnostic)", "issue": ceof_msg, "evidence": dict(ceof_diag)})
             e_data["claude_eof_diagnostic"] = ceof_diag
 
             e_other_displaced = sum(1 for p in ("responses", "chat", "claude") if e_data[p]["next_other_calls"] != [e_data[p]["primary"]])
+            e_same_stayed_primary = all(e_data[p]["next_same_calls"] == [e_data[p]["primary"]] for p in ("responses", "chat", "claude"))
             e_data["other_conv_displaced"] = e_other_displaced
+            e_data["same_conv_stayed_primary"] = e_same_stayed_primary
             e_ok = all(e_data[p]["passed"] is True for p in ("responses", "chat", "claude")) and cluster.disabled_count() == 0
             results["E"] = {
                 "passed": e_ok if assert_mode else None,
-                "expected": "Responses/Chat/Claude 单次断流：本次不重发、Responses/Chat 结算 1 次、同一对话下一轮走备用、另一对话仍走主渠道无冷却、60s 后同一对话回主；Claude 旧问题仅记 known_issue",
+                "expected": "Responses/Chat/Claude 单次断流：本次不重发、Responses/Chat 结算 1 次、同一对话下一轮仍留主渠道、另一对话也走主渠道无冷却；Claude 旧问题仅记 known_issue",
                 "actual": e_data,
             }
             print(
                 f"[{tag}] 场景 E 完成: ok={results['E']['passed']} (resp={e_data['responses']['passed']}, "
-                f"chat={e_data['chat']['passed']}, claude={e_data['claude']['passed']}, displaced={e_other_displaced})",
+                f"chat={e_data['chat']['passed']}, claude={e_data['claude']['passed']}, same_stay={e_same_stayed_primary}, displaced={e_other_displaced})",
                 flush=True,
             )
 
@@ -2148,15 +2133,18 @@ def run_suite(
             )
 
         # ------------------------------------------------------------------
-        # 场景 I：断流与冷却新规则专项 5 子项（合并同一次 60 秒等待）
+        # 场景 I：断流与冷却新规则专项 8 子项（I1 与 I6 合并同一次 60 秒等待）
         # ① 三接口反复断流（间隔 >3s、期间无成功）-> 整渠道冷却、别对话走备、约 60s 恢复
         # ② 断流与成功交错多次 -> 不冷却、别对话不被换走
         # ③ 客户端读到一半主动断开 3 次（间隔 >3s）-> 不冷却、同一对话下一轮仍走主渠道
         # ④ 流内真限流（写出一半后报 rate_limit_exceeded）-> 一次即冷却
-        # ⑤ 备用渠道不可用（备用返回真 429 冷却中）时，断流后的同一对话下一轮仍能用主渠道成功
+        # ⑤ 同一对话连断两次、备用在真 429 冷却中 -> 下一轮仍放开避让用主渠道成功
+        # ⑥ 同一对话连断两次（中间另一对话成功一次抵消计数）-> 第二次后走备用、约 60s 后回主（与 I1 合并等待）
+        # ⑦ 第一次断后把 Redis 断流记录时刻改成 601 秒前再断 -> 仍留主渠道
+        # ⑧ 同一对话并行两条先后断 -> 算同一次首断，下一轮仍走主渠道
         # ------------------------------------------------------------------
         if "I" in scenarios:
-            print(f"[{tag}] 运行场景 I: 断流新规则专项 5 子项（I2/I3/I4/I5 + I1 合并 60s 等待）...", flush=True)
+            print(f"[{tag}] 运行场景 I: 断流新规则专项 8 子项（I2/I3/I4/I5/I7/I8 + I6/I1 合并 60s 等待）...", flush=True)
             i_proto_specs = [
                 ("responses", RESPONSES_MODEL, 301, [302, 303], "half_drop_error"),
                 ("chat", CHAT_MODEL, 311, [312], "half_drop_eof"),
@@ -2290,7 +2278,7 @@ def run_suite(
             }
             print(f"[{tag}]   I4 完成: ok={i_data['I4_midstream_true_rate_limit']['passed']}", flush=True)
 
-            # --- I5：备用渠道也不可用（备用返回真 429 冷却中）时，断流后的同一对话下一轮仍能用主渠道成功 ---
+            # --- I5：同一对话连断两次、备用渠道在真 429 冷却中 -> 下一轮仍放开避让用主渠道成功 ---
             upstream.reset_modes()
             rcli.cmd("FLUSHDB")
             i5_protos = {}
@@ -2302,26 +2290,36 @@ def run_suite(
                 n_cool_b = next_nonce(f"i5_coolbak_{proto}")
                 upstream.set_request_rule(n_cool_b, pri, "queue_full_429")
                 r_cool_b = send_stream_request(cluster, upstream, factory, proto, f"sess-i5-{proto}-coolbak", n_cool_b, "0.5MB", 225, expect_complete=False)
-                # 同一对话在主渠道断流一次
-                n_drop = next_nonce(f"i5_drop_{proto}")
-                upstream.set_request_rule(n_drop, pri, drop_mode)
-                r_drop = send_stream_request(cluster, upstream, factory, proto, f"sess-i5-{proto}-same", n_drop, "0.5MB", 225, expect_complete=False)
-                # 备用仍在真 429 冷却中，同一对话下一轮应能回落主渠道并成功
+                # 同一对话在主渠道连断两次（中间另一对话成功一次抵消全局失败计数），第二次写入避让标记
+                n_drop1 = next_nonce(f"i5_drop1_{proto}")
+                upstream.set_request_rule(n_drop1, pri, drop_mode)
+                r_drop1 = send_stream_request(cluster, upstream, factory, proto, f"sess-i5-{proto}-same", n_drop1, "0.5MB", 225, expect_complete=False)
+                r_mid_ok = send_stream_request(cluster, upstream, factory, proto, f"sess-i5-{proto}-other", next_nonce(f"i5_midok_{proto}"), "0.5MB", 225)
+                n_drop2 = next_nonce(f"i5_drop2_{proto}")
+                upstream.set_request_rule(n_drop2, pri, drop_mode)
+                r_drop2 = send_stream_request(cluster, upstream, factory, proto, f"sess-i5-{proto}-same", n_drop2, "0.5MB", 225, expect_complete=False)
+                # 备用仍在真 429 冷却中，同一对话下一轮应放开避让回落主渠道并成功
                 r_next = send_stream_request(cluster, upstream, factory, proto, f"sess-i5-{proto}-same", next_nonce(f"i5_next_{proto}"), "0.5MB", 225)
                 for b in baks:
                     upstream.set_channel_mode(b, None)
                 i5_protos[proto] = {
                     "cool_backups_calls": r_cool_b["calls"],
-                    "drop_calls": r_drop["calls"],
-                    "drop_text_chunks_received": r_drop["text_chunks_received"],
+                    "drop1_calls": r_drop1["calls"],
+                    "drop1_text_chunks_received": r_drop1["text_chunks_received"],
+                    "mid_other_calls": r_mid_ok["calls"],
+                    "drop2_calls": r_drop2["calls"],
+                    "drop2_text_chunks_received": r_drop2["text_chunks_received"],
                     "next_same_calls": r_next["calls"],
                     "next_same_status": r_next["status"],
                     "next_same_integrity_ok": r_next["integrity_ok"],
                     "passed": (
                         r_init["status"] == 200 and r_init["integrity_ok"]
                         and all(b in r_cool_b["calls"] for b in baks)
-                        and r_drop["calls"] == [pri]
-                        and r_drop["text_chunks_received"] > 0
+                        and r_drop1["calls"] == [pri]
+                        and r_drop1["text_chunks_received"] > 0
+                        and r_mid_ok["calls"] == [pri] and r_mid_ok["status"] == 200 and r_mid_ok["integrity_ok"]
+                        and r_drop2["calls"] == [pri]
+                        and r_drop2["text_chunks_received"] > 0
                         and r_next["calls"] == [pri]
                         and r_next["status"] == 200
                         and r_next["integrity_ok"]
@@ -2334,9 +2332,151 @@ def run_suite(
             }
             print(f"[{tag}]   I5 完成: ok={i_data['I5_backup_cooling_primary_fallback']['passed']}", flush=True)
 
-            # --- I1：每种接口反复断流（间隔 >3s、期间无成功）-> 整渠道冷却、别的对话走备用、合并同一次约 60s 恢复 ---
+            # --- I7：第一次断后把 Redis 里该断流记录的时刻改成 601 秒前，再断，仍留主渠道 ---
             upstream.reset_modes()
             rcli.cmd("FLUSHDB")
+            i7_protos = {}
+            for proto, _, pri, _, drop_mode in i_proto_specs:
+                sess = f"sess-i7-{proto}-same"
+                r_init = send_stream_request(cluster, upstream, factory, proto, sess, next_nonce(f"i7_init_{proto}"), "0.5MB", 225)
+                n_d1 = next_nonce(f"i7_d1_{proto}")
+                upstream.set_request_rule(n_d1, pri, drop_mode)
+                r_d1 = send_stream_request(cluster, upstream, factory, proto, sess, n_d1, "0.5MB", 225, expect_complete=False)
+                r_mid = send_stream_request(cluster, upstream, factory, proto, f"sess-i7-{proto}-other", next_nonce(f"i7_mid_{proto}"), "0.5MB", 225)
+
+                sb_keys = rcli.cmd("KEYS", f"new-api:channel_stream_break:v1:*{sess}:{pri}") or []
+                rewritten_keys = []
+                backdated_ms = str(int(time.time() * 1000) - 601_000)
+                for k in sb_keys:
+                    rcli.cmd("SET", k, backdated_ms, "PX", "600000")
+                    rewritten_keys.append(k)
+
+                n_d2 = next_nonce(f"i7_d2_{proto}")
+                upstream.set_request_rule(n_d2, pri, drop_mode)
+                r_d2 = send_stream_request(cluster, upstream, factory, proto, sess, n_d2, "0.5MB", 225, expect_complete=False)
+                r_next = send_stream_request(cluster, upstream, factory, proto, sess, next_nonce(f"i7_next_{proto}"), "0.5MB", 225)
+                i7_protos[proto] = {
+                    "drop1_calls": r_d1["calls"],
+                    "rewritten_redis_keys": rewritten_keys,
+                    "drop2_calls": r_d2["calls"],
+                    "next_same_calls": r_next["calls"],
+                    "next_same_status": r_next["status"],
+                    "next_same_integrity_ok": r_next["integrity_ok"],
+                    "passed": (
+                        r_init["status"] == 200 and r_init["integrity_ok"]
+                        and r_d1["calls"] == [pri] and r_d1["text_chunks_received"] > 0
+                        and r_mid["calls"] == [pri] and r_mid["status"] == 200 and r_mid["integrity_ok"]
+                        and len(rewritten_keys) == 1
+                        and r_d2["calls"] == [pri] and r_d2["text_chunks_received"] > 0
+                        and r_next["calls"] == [pri] and r_next["status"] == 200 and r_next["integrity_ok"]
+                    ) if assert_mode else None,
+                }
+            i7_ok = all(i7_protos[p]["passed"] is True for p, *_ in i_proto_specs) and cluster.disabled_count() == 0
+            i_data["I7_window_expired_stays_primary"] = {
+                "passed": i7_ok if assert_mode else None,
+                "protocols": i7_protos,
+            }
+            print(f"[{tag}]   I7 完成: ok={i_data['I7_window_expired_stays_primary']['passed']}", flush=True)
+
+            # --- I8：同一对话并行两条先后断，算同一次首断，下一轮仍走主渠道 ---
+            upstream.reset_modes()
+            rcli.cmd("FLUSHDB")
+            i8_protos = {}
+            for proto, _, pri, _, drop_mode in i_proto_specs:
+                sess = f"sess-i8-{proto}-par"
+                r_init = send_stream_request(cluster, upstream, factory, proto, sess, next_nonce(f"i8_init_{proto}"), "0.5MB", 225)
+                n_p1 = next_nonce(f"i8_p1_{proto}")
+                n_p2 = next_nonce(f"i8_p2_{proto}")
+                barrier = threading.Barrier(2, timeout=15.0)
+                seq_lock = threading.Lock()
+                seq_num = [0]
+
+                def par_mode_fn(_cid, _meta, _bar=barrier, _sl=seq_lock, _sn=seq_num, _dm=drop_mode):
+                    _bar.wait()
+                    with _sl:
+                        _sn[0] += 1
+                        my_idx = _sn[0]
+                    if my_idx == 2:
+                        time.sleep(0.8)
+                    return _dm
+
+                upstream.set_channel_mode(pri, par_mode_fn)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    f1 = pool.submit(send_stream_request, cluster, upstream, factory, proto, sess, n_p1, "0.5MB", 225, cluster.ports[0], 45.0, False)
+                    f2 = pool.submit(send_stream_request, cluster, upstream, factory, proto, sess, n_p2, "0.5MB", 225, cluster.ports[1], 45.0, False)
+                    r_p1, r_p2 = f1.result(), f2.result()
+                upstream.set_channel_mode(pri, None)
+
+                r_next = send_stream_request(cluster, upstream, factory, proto, sess, next_nonce(f"i8_next_{proto}"), "0.5MB", 225)
+                i8_protos[proto] = {
+                    "par1_calls": r_p1["calls"],
+                    "par1_partial": r_p1["text_chunks_received"] > 0,
+                    "par2_calls": r_p2["calls"],
+                    "par2_partial": r_p2["text_chunks_received"] > 0,
+                    "next_same_calls": r_next["calls"],
+                    "next_same_status": r_next["status"],
+                    "next_same_integrity_ok": r_next["integrity_ok"],
+                    "passed": (
+                        r_init["status"] == 200 and r_init["integrity_ok"]
+                        and r_p1["calls"] == [pri] and r_p1["text_chunks_received"] > 0
+                        and r_p2["calls"] == [pri] and r_p2["text_chunks_received"] > 0
+                        and r_next["calls"] == [pri] and r_next["status"] == 200 and r_next["integrity_ok"]
+                    ) if assert_mode else None,
+                }
+            i8_ok = all(i8_protos[p]["passed"] is True for p, *_ in i_proto_specs) and cluster.disabled_count() == 0
+            i_data["I8_parallel_drops_stay_primary"] = {
+                "passed": i8_ok if assert_mode else None,
+                "protocols": i8_protos,
+            }
+            print(f"[{tag}]   I8 完成: ok={i_data['I8_parallel_drops_stay_primary']['passed']}", flush=True)
+
+            # --- I6：连断两次（中间另一对话成功一次）；第二次后走备用，约 60 秒后回主（与 I1 合并同一次 60s 等待） ---
+            upstream.reset_modes()
+            rcli.cmd("FLUSHDB")
+            i6_stage = {}
+            t_i6_last_fallback = None
+            for proto, _, pri, baks, drop_mode in i_proto_specs:
+                bak = baks[0]
+                sess_same = f"sess-i6-{proto}-same"
+                sess_other = f"sess-i6-{proto}-other"
+                r_init1 = send_stream_request(cluster, upstream, factory, proto, sess_same, next_nonce(f"i6_init1_{proto}"), "0.5MB", 225)
+                r_init2 = send_stream_request(cluster, upstream, factory, proto, sess_other, next_nonce(f"i6_init2_{proto}"), "0.5MB", 225)
+
+                # 第一次断流 -> 另一对话在主渠道成功一次抵消全局失败计数 -> 第二次断流写避让
+                n_d1 = next_nonce(f"i6_d1_{proto}")
+                upstream.set_request_rule(n_d1, pri, drop_mode)
+                r_d1 = send_stream_request(cluster, upstream, factory, proto, sess_same, n_d1, "0.5MB", 225, expect_complete=False, close_on_error_event=True)
+                r_mid_ok = send_stream_request(cluster, upstream, factory, proto, sess_other, next_nonce(f"i6_midok_{proto}"), "0.5MB", 225)
+                n_d2 = next_nonce(f"i6_d2_{proto}")
+                upstream.set_request_rule(n_d2, pri, drop_mode)
+                r_d2 = send_stream_request(cluster, upstream, factory, proto, sess_same, n_d2, "0.5MB", 225, expect_complete=False, close_on_error_event=True)
+
+                # 第二次断流后：同一对话下一轮走备用（写 60s 降级绑定）；另一对话仍走主渠道（同时抵消观测计数，不影响紧接着的 I1）
+                r_next_same = send_stream_request(cluster, upstream, factory, proto, sess_same, next_nonce(f"i6_next_{proto}"), "0.5MB", 225)
+                t_i6_last_fallback = time.monotonic()
+                r_next_other = send_stream_request(cluster, upstream, factory, proto, sess_other, next_nonce(f"i6_onext_{proto}"), "0.5MB", 225)
+                i6_stage[proto] = {
+                    "init_ok": (
+                        r_init1["status"] == 200 and r_init1["integrity_ok"]
+                        and r_init2["status"] == 200 and r_init2["integrity_ok"]
+                    ),
+                    "drop1_calls": r_d1["calls"],
+                    "drop1_partial": r_d1["text_chunks_received"] > 0,
+                    "mid_other_calls": r_mid_ok["calls"],
+                    "mid_other_ok": r_mid_ok["status"] == 200 and r_mid_ok["integrity_ok"],
+                    "drop2_calls": r_d2["calls"],
+                    "drop2_partial": r_d2["text_chunks_received"] > 0,
+                    "next_same_calls": r_next_same["calls"],
+                    "next_same_ok": r_next_same["status"] == 200 and r_next_same["integrity_ok"],
+                    "next_other_calls": r_next_other["calls"],
+                    "next_other_ok": r_next_other["status"] == 200 and r_next_other["integrity_ok"],
+                    "primary": pri,
+                    "backup": bak,
+                }
+
+            # --- I1：每种接口反复断流（间隔 >3s、期间无成功）-> 整渠道冷却、别的对话走备用、与 I6 合并同一次约 60s 恢复 ---
+            # 注意：不 FLUSHDB，保留 I6 的 60 秒降级绑定在同一轮等待中一起验证回主；上面 I6 的 r_next_other 已把主渠道观测计数归零。
+            upstream.reset_modes()
             i1_init_ok = {}
             for proto, _, pri, _, _ in i_proto_specs:
                 r_init = send_stream_request(cluster, upstream, factory, proto, f"sess-i1-{proto}-other", next_nonce(f"i1_init_{proto}"), "0.5MB", 225)
@@ -2363,10 +2503,14 @@ def run_suite(
                 t_last_other = time.monotonic()
                 i1_during[proto] = (r_o, r_n)
 
-            # 三种协议合并在同一次 60 秒等待里验证恢复
-            if assert_mode and t_last_other is not None:
-                wait_s = max(0.0, (t_last_other + 61.5) - time.monotonic())
-                print(f"[{tag}]   I1 三协议已冷却，合并等待约 60s 恢复（{wait_s:.1f}s）...", flush=True)
+            # 三种协议的 I1 冷却恢复与 I6 降级回主合并在同一次 60 秒等待里
+            if assert_mode and (t_last_other is not None or t_i6_last_fallback is not None):
+                target_t = max(
+                    (t_last_other + 61.5) if t_last_other is not None else 0.0,
+                    (t_i6_last_fallback + 62.0) if t_i6_last_fallback is not None else 0.0,
+                )
+                wait_s = max(0.0, target_t - time.monotonic())
+                print(f"[{tag}]   I1+I6 合并等待约 60s 恢复与回主（{wait_s:.1f}s）...", flush=True)
                 time.sleep(wait_s)
 
             i1_protos = {}
@@ -2418,7 +2562,38 @@ def run_suite(
             }
             print(f"[{tag}]   I1 完成: ok={i_data['I1_repeated_drop_cooldown_and_recovery']['passed']}", flush=True)
 
-            i_ok = i1_ok and i2_ok and i3_ok and i4_ok and i5_ok
+            # I1 试探恢复主渠道后，核对 I6 的同对话也已到期回主渠道
+            i6_protos = {}
+            for proto, _, pri, baks, _ in i_proto_specs:
+                st = i6_stage[proto]
+                bak = baks[0]
+                if assert_mode:
+                    r_back = send_stream_request(cluster, upstream, factory, proto, f"sess-i6-{proto}-same", next_nonce(f"i6_back_{proto}"), "0.5MB", 225)
+                    st["after_60s_calls"] = r_back["calls"]
+                    st["after_60s_ok"] = r_back["status"] == 200 and r_back["integrity_ok"]
+                    i6_rec = r_back["calls"] == [pri] and r_back["status"] == 200 and r_back["integrity_ok"]
+                else:
+                    st["after_60s_calls"] = None
+                    st["after_60s_ok"] = None
+                    i6_rec = None
+                st["passed"] = (
+                    st["init_ok"]
+                    and st["drop1_calls"] == [pri] and st["drop1_partial"]
+                    and st["mid_other_calls"] == [pri] and st["mid_other_ok"]
+                    and st["drop2_calls"] == [pri] and st["drop2_partial"]
+                    and st["next_same_calls"] == [bak] and st["next_same_ok"]
+                    and st["next_other_calls"] == [pri] and st["next_other_ok"]
+                    and i6_rec is True
+                ) if assert_mode else None
+                i6_protos[proto] = st
+            i6_ok = all(i6_protos[p]["passed"] is True for p, *_ in i_proto_specs) and cluster.disabled_count() == 0
+            i_data["I6_repeat_drop_switch_and_return"] = {
+                "passed": i6_ok if assert_mode else None,
+                "protocols": i6_protos,
+            }
+            print(f"[{tag}]   I6 完成: ok={i_data['I6_repeat_drop_switch_and_return']['passed']}", flush=True)
+
+            i_ok = i1_ok and i2_ok and i3_ok and i4_ok and i5_ok and i6_ok and i7_ok and i8_ok
             i_data["other_conv_displaced"] = i2_other_displaced
             i_data["i5_primary_fallback_ok"] = all(
                 i5_protos[p]["next_same_calls"] == [pri]
@@ -2426,12 +2601,19 @@ def run_suite(
                 and i5_protos[p]["next_same_integrity_ok"]
                 for p, _, pri, _, _ in i_proto_specs
             )
+            i_data["i6_repeat_switch_and_return_ok"] = i6_ok
+            i_data["i7_window_expired_stay_ok"] = i7_ok
+            i_data["i8_parallel_stay_ok"] = i8_ok
             results["I"] = {
                 "passed": i_ok if assert_mode else None,
-                "expected": "①三接口反复断流(>3s无成功)整渠道冷却且约60s恢复；②断流与成功交错不冷却；③客户端主动断开3次(>3s)不冷却且同会话仍走主；④流内rate_limit_exceeded一次即冷却；⑤备用真429冷却中断流后同会话下一轮仍用主渠道成功",
+                "expected": "①三接口反复断流(>3s无成功)整渠道冷却且约60s恢复；②断流与成功交错不冷却；③客户端主动断开3次(>3s)不冷却且同会话仍走主；④流内rate_limit_exceeded一次即冷却；⑤同对话连断两次且备用真429冷却中下一轮仍用主渠道成功；⑥同对话连断两次(中间别对话成功一次)走备用且约60s回主；⑦断流记录改到601s后再断仍留主渠道；⑧同对话并行两条先后断下一轮仍走主渠道",
                 "actual": i_data,
             }
-            print(f"[{tag}] 场景 I 完成: ok={results['I']['passed']} (I1={i1_ok}, I2={i2_ok}, I3={i3_ok}, I4={i4_ok}, I5={i5_ok})", flush=True)
+            print(
+                f"[{tag}] 场景 I 完成: ok={results['I']['passed']} "
+                f"(I1={i1_ok}, I2={i2_ok}, I3={i3_ok}, I4={i4_ok}, I5={i5_ok}, I6={i6_ok}, I7={i7_ok}, I8={i8_ok})",
+                flush=True,
+            )
 
         sqlite_lock_errors = cluster.check_sqlite_lock_errors()
         with upstream.lock:
@@ -2513,8 +2695,11 @@ def write_summary_md(output_dir: Path, report: dict):
                 new_rss = new_sc.get("gateway_peak_rss_mb", {})
                 lines.append(f"| H | 网关双实例内存峰值 (MB) | {old_rss.get('total', '-')} ({old_rss.get('gw1', '-')}+{old_rss.get('gw2', '-')}) | {new_rss.get('total', '-')} ({new_rss.get('gw1', '-')}+{new_rss.get('gw2', '-')}) |")
                 lines.append(f"| H | 总请求数 / 断流数 / 用户失败 / 重复结算 | {old_sc.get('total_requests', '-')} / {old_sc.get('half_drop_requests', '-')} / {old_sc.get('user_failures', '-')} / {old_sc.get('duplicate_billing', '-')} | {new_sc.get('total_requests', '-')} / {new_sc.get('half_drop_requests', '-')} / {new_sc.get('user_failures', '-')} / {new_sc.get('duplicate_billing', '-')} |")
+            if name == "E":
+                lines.append(f"| E | 单次断流后同对话仍留主渠道 | {old_sc.get('same_conv_stayed_primary', '-')} | {new_sc.get('same_conv_stayed_primary', '-')} |")
             if name == "I":
-                lines.append(f"| I | 备用冷却中断流后同会话回主成功 (I5) | {old_sc.get('i5_primary_fallback_ok', '-')} | {new_sc.get('i5_primary_fallback_ok', '-')} |")
+                lines.append(f"| I | 连断两次且备用冷却中同对话回主成功 (I5) | {old_sc.get('i5_primary_fallback_ok', '-')} | {new_sc.get('i5_primary_fallback_ok', '-')} |")
+                lines.append(f"| I | 连断两次切备且约 60s 回主 (I6) / 超 10m 留主 (I7) / 并行断留主 (I8) | {old_sc.get('i6_repeat_switch_and_return_ok', '-')} / {old_sc.get('i7_window_expired_stay_ok', '-')} / {old_sc.get('i8_parallel_stay_ok', '-')} | {new_sc.get('i6_repeat_switch_and_return_ok', '-')} / {new_sc.get('i7_window_expired_stay_ok', '-')} / {new_sc.get('i8_parallel_stay_ok', '-')} |")
 
     findings = report["new"].get("product_findings") or []
     lines += ["", "## 三、发现的产品代码问题"]

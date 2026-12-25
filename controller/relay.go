@@ -167,8 +167,10 @@ func relayAttemptLimit(c *gin.Context, relayFormat types.RelayFormat) int {
 // 2. 偶发故障（非硬故障/配置错误/真 429/流内数字 401-404、429 码/明确限流码/排队，含已写出内容后的偶发断流）：首次记计数，>=3 秒持续失败才冷却；
 // 3. 其余（真 429、明确限流码、流内数字 401-404/429 码、鉴权/欠费/配置错误、试探或冷却期内失败）：照旧立即冷却。
 // 第 1、2 类未冷却渠道时：未写出内容清原粘性并记为未冷却降级候选（备用成功后写降级绑定）；
-// 已写出内容则直接用避让标记原子覆盖亲和绑定（写失败或未写入时回退为删除绑定，冷却了的不写避让）。
-func recordChannelSoftCooldownForRelay(c *gin.Context, relayFormat types.RelayFormat, relayInfo *relaycommon.RelayInfo, channelID int, modelName string, newAPIError *types.NewAPIError) int {
+// 已写出内容的第 2 类偶发断流：同对话 10 分钟内在该渠道首断（或与首断并行的请求）留原渠道不动绑定，
+// 窗口内再断（或无亲和键/缓存异常退回）才用避让标记原子覆盖亲和绑定（写失败或未写入时回退为删除绑定）；
+// 第 1 类已写出内容照旧写避让，已冷却渠道不写避让直接删绑定。
+func recordChannelSoftCooldownForRelay(c *gin.Context, relayFormat types.RelayFormat, relayInfo *relaycommon.RelayInfo, channelID int, modelName string, newAPIError *types.NewAPIError, attemptStart time.Time) int {
 	if !softFailureCooldownEnabledForRelay(c, relayFormat) {
 		return 0
 	}
@@ -213,6 +215,19 @@ func recordChannelSoftCooldownForRelay(c *gin.Context, relayFormat types.RelayFo
 			errorClass = string(newAPIError.GetErrorType())
 		}
 		strikes = service.RecordChannelFailureCooldown(c, channelID, modelName, newAPIError.StatusCode, errorClass)
+	}
+	if uncooledReason == "transient" && relayOutputCommitted(c) {
+		repeat, sinceLast := service.ObserveConversationStreamBreak(c, channelID, attemptStart)
+		if !repeat {
+			// 同对话 10 分钟内在该渠道首断（或与首断并行）：保留原绑定不写避让，下轮继续复用缓存。
+			service.RecordStreamBreakActionForLog(c, "stay", 0)
+			return strikes
+		}
+		if service.AvoidChannelForCurrentConversation(c, channelID) || service.DeleteCurrentChannelAffinityBinding(c) {
+			service.RecordAffinityClearedForLog(c)
+			service.RecordStreamBreakActionForLog(c, "switch", sinceLast)
+		}
+		return strikes
 	}
 	if uncooledReason != "" && relayOutputCommitted(c) && service.AvoidChannelForCurrentConversation(c, channelID) {
 		service.RecordAffinityClearedForLog(c)
@@ -421,7 +436,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			if !useSoftFailureCooldown || relayRequestContextDone(c) {
 				return
 			}
-			strikes := recordChannelSoftCooldownForRelay(c, relayFormat, relayInfo, attemptChannel.Id, relayInfo.OriginModelName, upstreamErr)
+			strikes := recordChannelSoftCooldownForRelay(c, relayFormat, relayInfo, attemptChannel.Id, relayInfo.OriginModelName, upstreamErr, attemptStart)
 			disableChannelModelAfterFailure(c, attemptChannel, relayInfo.OriginModelName,
 				types.NewOpenAIError(errors.New("upstream stream failed after output"), types.ErrorCodeBadResponse, http.StatusBadGateway), strikes)
 		})
@@ -462,7 +477,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 
-		strikes := recordChannelSoftCooldownForRelay(c, relayFormat, relayInfo, channel.Id, relayInfo.OriginModelName, newAPIError)
+		strikes := recordChannelSoftCooldownForRelay(c, relayFormat, relayInfo, channel.Id, relayInfo.OriginModelName, newAPIError, attemptStart)
 		if common.GetContextKeyBool(c, constant.ContextKeyTworkImageRoute) && service.IsTworkImageChannelFailure(newAPIError) {
 			service.RecordChannelSoftCooldown(c, channel.Id, relayInfo.OriginModelName, newAPIError.StatusCode, "server_error")
 		}

@@ -89,6 +89,8 @@ type channelSoftCooldownLogInfo struct {
 	CacheDegraded           bool
 	AffinityCleared         bool
 	FailoverOutcomeRecorded bool
+	StreamBreakAction       string
+	StreamBreakSinceLast    time.Duration
 }
 
 type ChannelSoftCooldownEntry struct {
@@ -298,6 +300,16 @@ func RecordSoftCooldownObservedForLog(c *gin.Context, reasonClass string) {
 	}
 }
 
+// RecordStreamBreakActionForLog 记录已写出内容后偶发断流的处理动作："stay"（首断留原渠道）或 "switch"（窗口内再断并已写避让或删绑定）。
+func RecordStreamBreakActionForLog(c *gin.Context, action string, sinceLast time.Duration) {
+	info := getOrCreateSoftCooldownLogInfo(c)
+	if info == nil {
+		return
+	}
+	info.StreamBreakAction = action
+	info.StreamBreakSinceLast = sinceLast
+}
+
 func AppendChannelSoftCooldownAdminInfo(c *gin.Context, adminInfo map[string]interface{}) {
 	if c == nil || adminInfo == nil || !operation_setting.IsSoftFailureCooldownEnabled() {
 		return
@@ -306,7 +318,7 @@ func AppendChannelSoftCooldownAdminInfo(c *gin.Context, adminInfo map[string]int
 	if !hasInfo {
 		return
 	}
-	if !info.Applied && len(info.SkippedChannelIDs) == 0 && !info.CacheDegraded && !info.AffinityCleared && info.ReasonClass == "" && info.AvoidedChannelID == 0 {
+	if !info.Applied && len(info.SkippedChannelIDs) == 0 && !info.CacheDegraded && !info.AffinityCleared && info.ReasonClass == "" && info.AvoidedChannelID == 0 && info.StreamBreakAction == "" {
 		return
 	}
 	streamCommitted := common.GetContextKeyBool(c, constant.ContextKeyClaudeStreamCommitted) || common.GetContextKeyBool(c, constant.ContextKeyOpenAIStreamCommitted) || TworkResponsesStreamCommitted(c)
@@ -326,6 +338,12 @@ func AppendChannelSoftCooldownAdminInfo(c *gin.Context, adminInfo map[string]int
 	}
 	if info.AvoidedChannelID > 0 {
 		softCooldown["avoided_channel_id"] = info.AvoidedChannelID
+	}
+	if info.StreamBreakAction != "" {
+		softCooldown["stream_break_action"] = info.StreamBreakAction
+		if info.StreamBreakSinceLast > 0 {
+			softCooldown["stream_break_since_last_seconds"] = int(info.StreamBreakSinceLast / time.Second)
+		}
 	}
 	adminInfo["soft_cooldown"] = softCooldown
 }
@@ -402,6 +420,8 @@ func ResetSoftCooldownAndAffinityCachesForTest() {
 	channelFailureObservationOnce = sync.Once{}
 	channelAffinityCache = nil
 	channelAffinityCacheOnce = sync.Once{}
+	channelStreamBreakCache = nil
+	channelStreamBreakCacheOnce = sync.Once{}
 }
 
 func RecordChannelSoftCooldown(c *gin.Context, channelID int, modelName string, statusCode int, errorClass string) {

@@ -256,6 +256,7 @@ func newCooldownPolicyEnvWithCount(t *testing.T, modelPrefix string, channelCoun
 	t.Cleanup(func() {
 		*affinitySetting = origAffinity
 		service.ClearChannelAffinityCacheAll()
+		service.ResetSoftCooldownAndAffinityCachesForTest()
 	})
 
 	gin.SetMode(gin.TestMode)
@@ -1079,8 +1080,8 @@ func TestCooldownPolicyTrue429AuthBillingAndConfigErrorsKeepLegacyBehavior(t *te
 }
 
 // 已写出正文后断流不重发，覆盖 Chat、Responses、Claude 三种协议：
-// 单次偶发断流不冷却全局渠道，同一对话下一轮避让走备用（记 avoided_channel_id 且不进 skipped_channel_ids）、
-// 别的对话仍走原渠道，60 秒后本对话回到原渠道。
+// 单次偶发断流不冷却全局渠道且本对话先留在原渠道；10 分钟内同一对话在同一渠道再次偶发断流（期间别对话成功避免全局冷却）后，
+// 下一轮避让走备用（记 avoided_channel_id 且不进 skipped_channel_ids）、别的对话仍走原渠道，60 秒后本对话回到原渠道。
 func TestCooldownPolicyStreamFailureAfterOutputNeverResends(t *testing.T) {
 	protocols := []struct {
 		name        string
@@ -1156,6 +1157,7 @@ func TestCooldownPolicyStreamFailureAfterOutputNeverResends(t *testing.T) {
 			require.Equal(t, http.StatusOK, tc.send(env, "conv-other", false).Code)
 			require.Equal(t, []string{"primary"}, env.takeHits())
 
+			// 第一次偶发断流：本次不重发、不冷却全局渠道，且同一对话先留在原渠道。
 			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
 			w := tc.send(env, "conv-stream", true)
 			assert.Equal(t, []string{"primary"}, env.takeHits(), "已写出内容后本次不得重发")
@@ -1166,16 +1168,33 @@ func TestCooldownPolicyStreamFailureAfterOutputNeverResends(t *testing.T) {
 			_, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
 			assert.False(t, cooling, "单次偶发断流不得冷却全局渠道")
 
-			// 恢复主渠道：别的对话仍走主渠道；受断流影响的对话下一轮避让走备用，并输出 avoided_channel_id。
+			// 恢复主渠道：别的对话仍走主渠道（同时抵消全局失败计数），首断对话下一轮也留在原渠道。
 			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "主渠道回复") })
 			env.clock.Advance(10 * time.Second)
 			wOther := tc.send(env, "conv-other", false)
 			require.Equal(t, http.StatusOK, wOther.Code, wOther.Body.String())
 			assert.Equal(t, []string{"primary"}, env.takeHits(), "别的对话仍应走主渠道")
 
+			wStay := tc.send(env, "conv-stream", false)
+			require.Equal(t, http.StatusOK, wStay.Code, wStay.Body.String())
+			assert.Equal(t, []string{"primary"}, env.takeHits(), "首断后同一对话下一轮应留在原渠道")
+
+			// 10 分钟内同一对话在主渠道再次断流：写避让标记，下一轮走备用并输出 avoided_channel_id。
+			env.clock.Advance(10 * time.Second)
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
+			w2 := tc.send(env, "conv-stream", true)
+			assert.Equal(t, []string{"primary"}, env.takeHits(), "已写出内容后本次不得重发")
+			assert.Contains(t, w2.Body.String(), "写了一半")
+			assert.Contains(t, w2.Body.String(), tc.wantErrText)
+
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "主渠道回复") })
+			wOther2 := tc.send(env, "conv-other", false)
+			require.Equal(t, http.StatusOK, wOther2.Code, wOther2.Body.String())
+			assert.Equal(t, []string{"primary"}, env.takeHits(), "别的对话仍应走主渠道")
+
 			wNext := tc.send(env, "conv-stream", false)
 			require.Equal(t, http.StatusOK, wNext.Code, wNext.Body.String())
-			assert.Equal(t, []string{"backup"}, env.takeHits(), "同一对话下一轮应避让主渠道走备用")
+			assert.Equal(t, []string{"backup"}, env.takeHits(), "窗口内再次断流后同一对话下一轮应避让主渠道走备用")
 			adminInfo, _ := env.lastLogSnapshot()
 			sc, ok := adminInfo["soft_cooldown"].(map[string]interface{})
 			require.True(t, ok, "发生避让时应输出 admin_info.soft_cooldown")

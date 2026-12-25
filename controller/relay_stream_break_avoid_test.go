@@ -610,7 +610,24 @@ func TestStreamBreakRedisAvoidWriteFailureFallsBackToDeleteBinding(t *testing.T)
 	require.NoError(t, err)
 	assert.Equal(t, fmt.Sprint(env.channels[0].Id), valBefore)
 
-	// 开启 hook，仅让写避让标记的 SET 失败，触发单次偶发断流。
+	// 先在主渠道首断一次（首断不动原绑定），再由另一对话成功抵消全局计数，随后开启 hook 触发第二次断流写避让标记失败。
+	env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n"+
+			"data: {\"error\":{\"message\":\"upstream dropped\",\"type\":\"server_error\"}}\n\n")
+	})
+	_ = env.sendChat("conv-avoid-err", true)
+	assert.Equal(t, []string{"primary"}, env.takeHits())
+	assert.True(t, mr.Exists(affinityKey), "首断不得改动原亲和绑定")
+
+	env.clock.Advance(time.Second)
+	env.setPrimary(nil)
+	require.Equal(t, http.StatusOK, env.sendChat("conv-clear-obs", false).Code)
+	require.Equal(t, []string{"primary"}, env.takeHits())
+
+	// 开启 hook，仅让第二次断流写避让标记的 SET 失败。
+	env.clock.Advance(time.Second)
 	failHook.enabled.Store(true)
 	env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -851,10 +868,18 @@ func TestStreamBreakAvoidAndCountReadyBeforeErrorFrameReachesClient(t *testing.T
 			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "主渠道回复") })
 			env.setBackup(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "备用渠道回复") })
 
-			// 先建立主渠道粘性。
+			// 先建立主渠道粘性并完成首断（另由别的对话成功抵消全局计数），随后再断触发写避让。
 			require.Equal(t, http.StatusOK, sendNormal(env, tc.proto, "conv-imm").Code)
 			require.Equal(t, []string{"primary"}, env.takeHits())
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
+			env.router.ServeHTTP(httptest.NewRecorder(), env.newProtocolRequest(context.Background(), tc.proto, "conv-imm", true))
+			require.Equal(t, []string{"primary"}, env.takeHits())
+			env.clock.Advance(time.Second)
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "主渠道回复") })
+			require.Equal(t, http.StatusOK, sendNormal(env, tc.proto, "conv-imm-clear").Code)
+			require.Equal(t, []string{"primary"}, env.takeHits())
 
+			env.clock.Advance(time.Second)
 			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
 			var retryHits []string
 			var retryCode int
@@ -862,7 +887,7 @@ func TestStreamBreakAvoidAndCountReadyBeforeErrorFrameReachesClient(t *testing.T
 				ResponseRecorder: httptest.NewRecorder(),
 				needle:           tc.errNeedle,
 				onHit: func() {
-					// 客户端刚看到错误帧的瞬间立即续发同一对话：清空第一条的 hit，只看续发命中的渠道。
+					// 客户端刚看到错误帧的瞬间立即续发同一对话：清空本次的 hit，只看续发命中的渠道。
 					_ = env.takeHits()
 					w2 := sendNormal(env, tc.proto, "conv-imm")
 					retryCode = w2.Code
@@ -873,11 +898,11 @@ func TestStreamBreakAvoidAndCountReadyBeforeErrorFrameReachesClient(t *testing.T
 
 			require.True(t, w.fired, "应观测到断流错误帧写出")
 			assert.Equal(t, http.StatusOK, retryCode)
-			assert.Equal(t, []string{"backup"}, retryHits, "看到错误帧瞬间续发同一对话必须已写好避让并走备用")
+			assert.Equal(t, []string{"backup"}, retryHits, "看到第二次断流错误帧瞬间续发同一对话必须已写好避让并走备用")
 		})
 
 		t.Run(tc.name+"/client_disconnect_on_error_frame_counts_once_and_avoids", func(t *testing.T) {
-			// 子验证 A：读到错误帧立刻取消 context -> 避让生效 + 故障已计数（3 秒后再断流即冷却）。
+			// 子验证 A：首断后由别对话成功抵消计数，第二次断流读到错误帧立刻取消 context -> 避让生效 + 故障已计数（3 秒后再断流即冷却）。
 			env := newCooldownPolicyEnv(t, "errframe-cancel-cool-"+tc.name, 2, 5, false)
 			if tc.setup != nil {
 				tc.setup(env)
@@ -887,6 +912,15 @@ func TestStreamBreakAvoidAndCountReadyBeforeErrorFrameReachesClient(t *testing.T
 			require.Equal(t, http.StatusOK, sendNormal(env, tc.proto, "conv-cancel-err").Code)
 			require.Equal(t, []string{"primary"}, env.takeHits())
 
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
+			env.router.ServeHTTP(httptest.NewRecorder(), env.newProtocolRequest(context.Background(), tc.proto, "conv-cancel-err", true))
+			require.Equal(t, []string{"primary"}, env.takeHits())
+			env.clock.Advance(time.Second)
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "主渠道回复") })
+			require.Equal(t, http.StatusOK, sendNormal(env, tc.proto, "conv-cancel-clear").Code)
+			require.Equal(t, []string{"primary"}, env.takeHits())
+
+			env.clock.Advance(time.Second)
 			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
 			reqCtx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -1100,7 +1134,22 @@ func TestStreamBreakAvoidanceDoesNotConsumePrimaryRecoveryProbeLease(t *testing.
 				_, _ = useMiniRedisForCooldownPolicyTest(t)
 			}
 
-			// t=0s: conv-avoid 在主渠道断流一次 -> 写 60s 避让标记（到期 t=60s），主渠道不冷却。
+			// t=0s 首断，t=1s 另一对话成功抵消计数，t=2s 再断 -> 写 60s 避让标记，主渠道不冷却。
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"写了一半\"}}]}\n\n"+
+					"data: {\"error\":{\"message\":\"upstream dropped\",\"type\":\"server_error\"}}\n\n")
+			})
+			env.sendChat("conv-avoid", true)
+			require.Equal(t, []string{"primary"}, env.takeHits())
+
+			env.clock.Advance(time.Second)
+			env.setPrimary(nil)
+			require.Equal(t, http.StatusOK, env.sendChat("conv-clear-obs", false).Code)
+			require.Equal(t, []string{"primary"}, env.takeHits())
+
+			env.clock.Advance(time.Second)
 			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				w.WriteHeader(http.StatusOK)

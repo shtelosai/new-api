@@ -234,12 +234,17 @@ def main():
         assert relay('session-c')[0] == 200 and calls == [301], calls
 
         # 5. 已写出内容后断流（partial）：
-        #    新规则：断流一次不冷却主渠道 301，仅让断流会话 session-c 降级走备用 302（最多 cooldown_seconds，备用成功后重新起算），
-        #    别的会话 session-a 仍走主渠道 301；降级到期后 session-c 回到 301。
+        #    断流一次不冷却主渠道 301，断流会话 session-c 也先留在 301（换渠道会丢提示词缓存）；10 分钟内在 301 再断，
+        #    才让它降级走备用 302（最多 cooldown_seconds，备用成功后重新起算），别的会话 session-a 仍走 301；到期后 session-c 回到 301。
         #    若反复断流（间隔 >=3 秒且期间无成功），则整渠道冷却 301，别的会话也走 302，到期后恢复。
         status, body = relay('session-c', 'partial', stream=True)
         assert status == 200 and calls == [301] and b'partial' in body and b'"type":"error"' in body, (status, calls, body)
-        # 单次断流：仅断流会话 session-c 下一轮走 302，另一会话 session-a 仍走主渠道 301（且该成功会抵消观测计数）。
+        # 单次断流：两个会话都仍走主渠道 301（成功会抵消观测计数）。
+        assert relay('session-c')[0] == 200 and calls == [301], calls
+        assert relay('session-a')[0] == 200 and calls == [301], calls
+        # 同一会话再断：仅 session-c 下一轮走 302，session-a 仍走 301。
+        status, body = relay('session-c', 'partial', stream=True)
+        assert status == 200 and calls == [301] and b'partial' in body and b'"type":"error"' in body, (status, calls, body)
         assert relay('session-c')[0] == 200 and calls == [302], calls
         assert relay('session-a')[0] == 200 and calls == [301], calls
         # 等待降级期限到期，session-c 回到主渠道 301。
@@ -319,7 +324,7 @@ def main():
         def logs():
             with sqlite3.connect(dbpath) as db:
                 return db.execute('SELECT channel_id,quota,prompt_tokens,completion_tokens FROM logs WHERE token_id=201 AND type=2 ORDER BY id').fetchall()
-        expected_before_hb = [301, 301, 302, 301, 301, 302, 302, 302, 302, 302, 302, 301, 301, 301, 302, 301, 301, 301, 301, 302, 301]
+        expected_before_hb = [301, 301, 302, 301, 301, 302, 302, 302, 302, 302, 302, 301, 301, 301, 301, 301, 301, 302, 301, 301, 301, 301, 302, 301]
         wait_until(lambda: len(logs()) == len(expected_before_hb))
         consumed = logs()
         assert [row[0] for row in consumed] == expected_before_hb, consumed
