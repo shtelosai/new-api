@@ -455,7 +455,31 @@ func TestStreamErrorAfterOutputNonTransientCoolsImmediately(t *testing.T) {
 	}
 }
 
-// ⑥ 只有一个渠道、或备用渠道全在冷却时，断流后的下一轮仍能用原渠道，绝不因为避让返回 503。
+// breakTwiceToAvoidPrimary 让同一对话在主渠道 10 分钟内连断两次并写上避让标记；中间由另一对话成功一次抵消整渠道计数，主渠道不冷却。
+func breakTwiceToAvoidPrimary(t *testing.T, env *cooldownPolicyEnv, tc streamBreakProtocol, session string) {
+	t.Helper()
+	env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
+	tc.send(env, context.Background(), session, true)
+	require.Equal(t, []string{"primary"}, env.takeHits())
+
+	env.clock.Advance(time.Second)
+	env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "主渠道回复") })
+	require.Equal(t, http.StatusOK, tc.send(env, context.Background(), "conv-clear-obs", false).Code)
+	require.Equal(t, []string{"primary"}, env.takeHits())
+
+	env.clock.Advance(time.Second)
+	env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
+	tc.send(env, context.Background(), session, true)
+	require.Equal(t, []string{"primary"}, env.takeHits())
+	adminInfo, _ := env.lastLogSnapshot()
+	sc, ok := adminInfo["soft_cooldown"].(map[string]interface{})
+	require.True(t, ok)
+	require.Equal(t, "switch", sc["stream_break_action"], "第二次断流应已写避让标记")
+	_, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
+	require.False(t, cooling)
+}
+
+// ⑥ 只有一个渠道、或备用渠道全在冷却时，第二次断流写了避让后，下一轮仍能用原渠道，绝不因为避让返回 503。
 func TestStreamBreakAvoidanceReleasesWhenNoOtherChannelAvailable(t *testing.T) {
 	for _, tc := range streamBreakProtocols() {
 		t.Run(tc.name+"_single_channel", func(t *testing.T) {
@@ -463,11 +487,7 @@ func TestStreamBreakAvoidanceReleasesWhenNoOtherChannelAvailable(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(env)
 			}
-			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
-			tc.send(env, context.Background(), "conv-solo", true)
-			assert.Equal(t, []string{"primary"}, env.takeHits())
-			_, cooling := service.GetChannelSoftCooldown(nil, env.channels[0].Id, env.modelName)
-			assert.False(t, cooling)
+			breakTwiceToAvoidPrimary(t, env, tc, "conv-solo")
 
 			// 只有主渠道：下一轮放开避让照常用原渠道，不能 503。
 			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "单渠道恢复") })
@@ -482,11 +502,8 @@ func TestStreamBreakAvoidanceReleasesWhenNoOtherChannelAvailable(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(env)
 			}
-			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
 			env.setBackup(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "备用渠道回复") })
-
-			tc.send(env, context.Background(), "conv-cool-backup", true)
-			assert.Equal(t, []string{"primary"}, env.takeHits())
+			breakTwiceToAvoidPrimary(t, env, tc, "conv-cool-backup")
 
 			// 备用渠道进入冷却，主渠道恢复健康。
 			service.RecordChannelSoftCooldown(nil, env.channels[1].Id, env.modelName, http.StatusTooManyRequests, "rate_limit_error")
@@ -780,9 +797,9 @@ func (e *cooldownPolicyEnv) newProtocolRequest(ctx context.Context, proto, sessi
 	}
 }
 
-// 断流错误帧写出给客户端之前，故障计数与避让标记必须已落盘：
-// ① 客户端刚看到错误帧立即续发同一对话 → 必须走备用；
-// ② 客户端刚看到错误帧立即断开（context 取消）→ 故障仍已计数、避让仍生效，且只计一次。
+// 同一对话第二次断流时，错误帧写出给客户端之前，故障计数与避让标记必须已落盘：
+// ① 客户端刚看到第二次断流的错误帧立即续发同一对话 → 必须走备用；
+// ② 客户端刚看到第二次断流的错误帧立即断开（context 取消）→ 故障仍已计数、避让仍生效，且只计一次。
 // 覆盖 Chat 流内报错、Chat 直接断开、Responses、Claude。
 func TestStreamBreakAvoidAndCountReadyBeforeErrorFrameReachesClient(t *testing.T) {
 	type breakCase struct {

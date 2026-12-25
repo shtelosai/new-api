@@ -204,7 +204,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				sr.Stop(upstreamErr)
 				return
 			}
-			// 已写出正文后才报错：这次回复不能重来。先记录渠道故障与避让，再原样发出错误帧（不走普通增量转换），不发成功收尾。
+			// 已写出正文后才报错：这次回复不能重来。先回调记录渠道故障并按规则决定留在原渠道还是避让，再原样发出错误帧（不走普通增量转换），不发成功收尾。
 			if !failedAfterCommit {
 				failedAfterCommit = true
 				if onFailed, ok := common.GetContextKeyType[func(*types.NewAPIError)](c, constant.ContextKeyOnUpstreamFailedAfterCommit); ok && onFailed != nil {
@@ -244,7 +244,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	}
 	if failedAfterCommit || (committed && brokenStream) {
-		// 写出正文后断流或报错：先补发还没发出的最后一段，再回调记录故障与避让并发断流错误帧（客户端据 upstream_stream_error 续写），
+		// 写出正文后断流或报错：先补发还没发出的最后一段，再回调记录故障并按规则决定留在原渠道还是避让，然后发断流错误帧（客户端据 upstream_stream_error 续写），
 		// 不补成功收尾；用量优先取上游最后一段里的真实值。
 		common.SetContextKey(c, constant.ContextKeyUpstreamFailedAfterCommit, true)
 		if !failedAfterCommit {
