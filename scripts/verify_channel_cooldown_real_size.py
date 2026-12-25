@@ -2348,7 +2348,8 @@ def run_suite(
                 rewritten_keys = []
                 backdated_ms = str(int(time.time() * 1000) - 601_000)
                 for k in sb_keys:
-                    rcli.cmd("SET", k, backdated_ms, "PX", "600000")
+                    # 记录格式「毫秒:编号:结果」，只改时间
+                    rcli.cmd("SET", k, ":".join([backdated_ms, *rcli.cmd("GET", k).split(":")[1:]]), "PX", "600000")
                     rewritten_keys.append(k)
 
                 n_d2 = next_nonce(f"i7_d2_{proto}")
