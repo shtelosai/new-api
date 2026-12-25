@@ -141,6 +141,8 @@ func TestResponsesFailedStreamDoesNotBindOrAppendAnotherReply(t *testing.T) {
 			assert.NotContains(t, w.Body.String(), "}{")
 			_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, name)
 			assert.False(t, cooling, "单次断流不冷却全局渠道，当前对话也先留在原渠道")
+			_, bound := lookupResponsesAffinity(name, "stream-a")
+			assert.False(t, bound, "断流的回复不算成功，不能写会话绑定")
 			hosts = nil
 			requestResponsesFailover(router, name, "stream-other-1", true)
 			assert.Equal(t, []string{"channel-9700.test"}, hosts, "首断后其他对话仍走原渠道")
@@ -383,12 +385,16 @@ func TestResponsesStreamClientDisconnectAfterEndKeepsRules(t *testing.T) {
 	assert.Equal(t, []string{"channel-9700.test"}, send("stay-on-b"), "主渠道恢复后，降级过的会话也回到最高优先级")
 }
 
-func responsesAffinityChannel(t *testing.T, name, session string) int {
-	t.Helper()
+func lookupResponsesAffinity(name, session string) (int, bool) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(fmt.Sprintf(`{"model":%q,"prompt_cache_key":%q}`, name, session)))
 	c.Request.Header.Set("Content-Type", "application/json")
-	id, found := service.GetPreferredChannelByAffinity(c, name, "default")
+	return service.GetPreferredChannelByAffinity(c, name, "default")
+}
+
+func responsesAffinityChannel(t *testing.T, name, session string) int {
+	t.Helper()
+	id, found := lookupResponsesAffinity(name, session)
 	require.True(t, found, "应已记下会话绑定")
 	return id
 }
