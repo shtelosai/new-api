@@ -58,26 +58,21 @@ func getChannelStreamBreakCache() *cachex.HybridCache[int64] {
 	return channelStreamBreakCache
 }
 
-// 一步原子读写同对话×渠道的上次断流时刻（Unix 毫秒）：
-// - 无记录、解析失败或距上次已超窗口：写 now，返回 {0, 0}（首断）；
-// - attemptStart <= last（上次断流前已在并行跑的请求）：不改记录、不续 TTL，返回 {0, 0}（算同一次）；
-// - 其余（窗口内且本次尝试严格晚于上次断流开始）：更新为 now，返回 {1, now-last}（又断）。
+// 一步判断同对话×渠道是否又断，记录值是上次断流时刻（Unix 毫秒）：
+//   - 无记录、解析失败或距上次已超窗口：写 now，返回 {0, 0}（首断）；
+//   - attemptStart <= last（上次断流前已在并行跑的请求）：不改记录、不续 TTL，返回 {0, 0}（算同一次）；
+//   - 其余：返回 {1, now-last}（又断），不在脚本里改记录——回包丢失时 go-redis 会重发脚本，
+//     若已写成 now，重发会把又断误判为首断。时刻由调用方随后单独更新，重复执行无害。
 const observeConversationStreamBreakScript = `local current = redis.call('GET', KEYS[1])
 local now_ms = tonumber(ARGV[1])
 local attempt_ms = tonumber(ARGV[2])
 local window_ms = tonumber(ARGV[3])
-if current then
-  local parsed = string.match(current, '^%-?%d+$')
-  local last_ms = parsed and tonumber(parsed) or nil
-  if last_ms and (now_ms - last_ms) <= window_ms then
-    if attempt_ms <= last_ms then
-      return {0, 0}
-    end
-    redis.call('SET', KEYS[1], ARGV[1], 'PX', window_ms)
-    local diff_ms = now_ms - last_ms
-    if diff_ms < 0 then diff_ms = 0 end
-    return {1, diff_ms}
+local last_ms = current and string.match(current, '^%d+$') and tonumber(current)
+if last_ms and (now_ms - last_ms) <= window_ms then
+  if attempt_ms <= last_ms then
+    return {0, 0}
   end
+  return {1, math.max(0, now_ms - last_ms)}
 end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', window_ms)
 return {0, 0}`
@@ -108,50 +103,50 @@ func ObserveConversationStreamBreak(c *gin.Context, channelID int, attemptStart 
 	defer cancel()
 
 	cache := getChannelStreamBreakCache()
+	failed := func(err error) {
+		// 亲和键可能含用户会话标识，日志只留指纹。
+		common.SysError(fmt.Sprintf("channel stream break observation failed: channel=%d, key_fp=%s, err=%v", channelID, affinityFingerprint(cacheKey), err))
+		channelSoftCooldownCacheErrors.WithLabelValues("stream_break").Inc()
+	}
 	if common.RedisEnabled && common.RDB != nil {
 		res, err := common.RDB.Eval(ctx, observeConversationStreamBreakScript,
 			[]string{cache.FullKey(key)}, nowMs, attemptMs, windowMs).Int64Slice()
-		if err != nil || len(res) < 2 {
-			if err == nil {
-				err = fmt.Errorf("unexpected stream break script result len=%d", len(res))
-			}
-			common.SysError(fmt.Sprintf("channel stream break observation failed: key=%s, err=%v", key, err))
-			channelSoftCooldownCacheErrors.WithLabelValues("stream_break").Inc()
+		if err == nil && len(res) != 2 {
+			err = fmt.Errorf("unexpected stream break script result len=%d", len(res))
+		}
+		if err != nil {
+			failed(err)
 			return true, 0
 		}
-		if res[0] == 1 {
-			return true, time.Duration(res[1]) * time.Millisecond
-		}
-		return false, 0
-	}
-
-	channelStreamBreakMu.Lock()
-	defer channelStreamBreakMu.Unlock()
-	lastMs, found, err := cache.GetWithContext(ctx, key)
-	if err != nil {
-		common.SysError(fmt.Sprintf("channel stream break observation failed: key=%s, err=%v", key, err))
-		channelSoftCooldownCacheErrors.WithLabelValues("stream_break").Inc()
-		return true, 0
-	}
-	if found && nowMs-lastMs <= windowMs {
-		if attemptMs <= lastMs {
+		if res[0] != 1 {
 			return false, 0
 		}
-		if err := cache.SetWithTTLContext(ctx, key, nowMs, StreamBreakRepeatWindow); err != nil {
-			common.SysError(fmt.Sprintf("channel stream break observation failed: key=%s, err=%v", key, err))
-			channelSoftCooldownCacheErrors.WithLabelValues("stream_break").Inc()
+		sinceLast = time.Duration(res[1]) * time.Millisecond
+	} else {
+		channelStreamBreakMu.Lock()
+		defer channelStreamBreakMu.Unlock()
+		lastMs, found, err := cache.GetWithContext(ctx, key)
+		if err != nil {
+			failed(err)
 			return true, 0
 		}
-		diffMs := nowMs - lastMs
-		if diffMs < 0 {
-			diffMs = 0
+		if found && nowMs-lastMs <= windowMs {
+			if attemptMs <= lastMs {
+				return false, 0
+			}
+			repeat, sinceLast = true, time.Duration(max(0, nowMs-lastMs))*time.Millisecond
 		}
-		return true, time.Duration(diffMs) * time.Millisecond
+		if !repeat {
+			if err := cache.SetWithTTLContext(ctx, key, nowMs, StreamBreakRepeatWindow); err != nil {
+				failed(err)
+				return true, 0
+			}
+			return false, 0
+		}
 	}
+	// 又断：窗口从这次重新算，回到原渠道后很快再断能立刻再换。写失败只影响窗口起点，本次仍按又断处理。
 	if err := cache.SetWithTTLContext(ctx, key, nowMs, StreamBreakRepeatWindow); err != nil {
-		common.SysError(fmt.Sprintf("channel stream break observation failed: key=%s, err=%v", key, err))
-		channelSoftCooldownCacheErrors.WithLabelValues("stream_break").Inc()
-		return true, 0
+		failed(err)
 	}
-	return false, 0
+	return true, sinceLast
 }

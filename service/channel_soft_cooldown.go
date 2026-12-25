@@ -300,7 +300,7 @@ func RecordSoftCooldownObservedForLog(c *gin.Context, reasonClass string) {
 	}
 }
 
-// RecordStreamBreakActionForLog 记录已写出内容后偶发断流的处理动作："stay"（首断留原渠道）或 "switch"（窗口内再断并已写避让或删绑定）。
+// RecordStreamBreakActionForLog 记录已写出内容后偶发断流的处理动作："stay"（首断留原渠道）或 "switch"（窗口内再断并已写避让）。
 func RecordStreamBreakActionForLog(c *gin.Context, action string, sinceLast time.Duration) {
 	info := getOrCreateSoftCooldownLogInfo(c)
 	if info == nil {

@@ -1072,6 +1072,15 @@ func TestStreamBreakLatePrimarySuccessReturnsConversationAndKeepsFailureCount(t 
 			require.Equal(t, http.StatusOK, sendReq(env, tc.proto, "conv-other", tc.proto != "chat").Code)
 			require.Equal(t, []string{"primary"}, env.takeHits())
 
+			// 先断过一次，后面 B 再断才会写避让；一次成功抵消整渠道计数。
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
+			_ = sendReq(env, tc.proto, "conv-race", true)
+			env.clock.Advance(time.Second)
+			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeOK(w, "主渠道回复") })
+			require.Equal(t, http.StatusOK, sendReq(env, tc.proto, "conv-other", tc.proto != "chat").Code)
+			env.clock.Advance(time.Second)
+			_ = env.takeHits()
+
 			// 请求 A 先在主渠道开始并挂住；请求 B 随后进入主渠道并断流写避让标记。
 			aEntered := make(chan struct{})
 			releaseA := make(chan struct{})
@@ -1095,6 +1104,8 @@ func TestStreamBreakLatePrimarySuccessReturnsConversationAndKeepsFailureCount(t 
 			env.clock.Advance(time.Second) // A 早于断流开始
 			wB := sendReq(env, tc.proto, "conv-race", true)
 			assert.Contains(t, wB.Body.String(), "写了一半")
+			adminB, _ := env.lastLogSnapshot()
+			require.Equal(t, "switch", adminB["soft_cooldown"].(map[string]interface{})["stream_break_action"], "B 应已写避让")
 
 			// A 在 B 写完避让标记后才成功返回。
 			close(releaseA)

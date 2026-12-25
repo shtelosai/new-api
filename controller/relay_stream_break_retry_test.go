@@ -283,7 +283,7 @@ func TestStreamBreakAfterTenMinutesStaysOnPrimary(t *testing.T) {
 			assert.Equal(t, []string{"primary"}, env.takeHits())
 
 			// 超过 10 分钟再断：仍算首断，留原渠道。
-			env.clock.Advance(service.StreamBreakRepeatWindow)
+			env.clock.Advance(599 * time.Second) // 距首断 601 秒
 			env.setPrimary(func(w http.ResponseWriter, _ *http.Request) { tc.writeBroken(w) })
 			_ = tc.send(env, context.Background(), "conv-10m", true)
 			assert.Equal(t, []string{"primary"}, env.takeHits())

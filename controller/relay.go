@@ -223,13 +223,14 @@ func recordChannelSoftCooldownForRelay(c *gin.Context, relayFormat types.RelayFo
 			service.RecordStreamBreakActionForLog(c, "stay", 0)
 			return strikes
 		}
-		if service.AvoidChannelForCurrentConversation(c, channelID) || service.DeleteCurrentChannelAffinityBinding(c) {
+		if service.AvoidChannelForCurrentConversation(c, channelID) {
 			service.RecordAffinityClearedForLog(c)
 			service.RecordStreamBreakActionForLog(c, "switch", sinceLast)
+			return strikes
 		}
-		return strikes
+		// 避让没写成：只删绑定，下一轮可能仍按优先级回到原渠道，日志不记 switch。
 	}
-	if uncooledReason != "" && relayOutputCommitted(c) && service.AvoidChannelForCurrentConversation(c, channelID) {
+	if uncooledReason == "congestion" && relayOutputCommitted(c) && service.AvoidChannelForCurrentConversation(c, channelID) {
 		service.RecordAffinityClearedForLog(c)
 	} else if service.DeleteCurrentChannelAffinityBinding(c) {
 		service.RecordAffinityClearedForLog(c)

@@ -143,14 +143,14 @@ func TestObserveConversationStreamBreakRedisAndMemory(t *testing.T) {
 			}
 
 			// 4. 恰好等于 10 分钟边界且 attemptStart > last -> 仍算窗口内又断。
-			advance(StreamBreakRepeatWindow)
+			advance(600 * time.Second)
 			repeatBoundary, sinceBoundary := ObserveConversationStreamBreak(newStreamBreakTestCtx(convKey), ch1, tSecond.Add(time.Second))
 			assert.True(t, repeatBoundary)
-			assert.Equal(t, StreamBreakRepeatWindow, sinceBoundary)
+			assert.Equal(t, 600*time.Second, sinceBoundary)
 			tThird := currentNow()
 
 			// 5. 超过 10 分钟（now - last > 窗口）-> 重新按首断处理并写入新时刻。
-			advance(StreamBreakRepeatWindow + time.Millisecond)
+			advance(601 * time.Second)
 			repeatExpired, sinceExpired := ObserveConversationStreamBreak(newStreamBreakTestCtx(convKey), ch1, tThird.Add(time.Second))
 			assert.False(t, repeatExpired)
 			assert.Zero(t, sinceExpired)
@@ -355,7 +355,7 @@ func TestObserveConversationStreamBreakConcurrentRace(t *testing.T) {
 			}
 			close(startGate2)
 			wg.Wait()
-			assert.Equal(t, int32(1), repeatAfter.Load(), "同一批并发重试中，只有第一个抢先看到旧时刻的返回 repeat=true，其余因 retryStart <= 新写入时刻视为同一次")
+			assert.GreaterOrEqual(t, repeatAfter.Load(), int32(1), "首断之后才开始的并发重试再断，至少一个判为又断（多个同时判为又断也只是重复写同样的避让）")
 		})
 	}
 }
@@ -412,4 +412,26 @@ func TestAppendChannelSoftCooldownAdminInfoStreamBreakFields(t *testing.T) {
 		assert.NotContains(t, sc, "stream_break_action")
 		assert.NotContains(t, sc, "stream_break_since_last_seconds")
 	})
+}
+
+// 回包丢失时 go-redis 会用同样的参数重发脚本：又断必须仍是又断，首断仍是首断。
+func TestObserveConversationStreamBreakScriptReplayKeepsResult(t *testing.T) {
+	mr, rdb := useMiniRedisForStreamBreakTest(t)
+	const key = "stream-break-replay"
+	eval := func(now, attempt int64) []int64 {
+		res, err := rdb.Eval(context.Background(), observeConversationStreamBreakScript, []string{key}, now, attempt, 600_000).Int64Slice()
+		require.NoError(t, err)
+		return res
+	}
+	const first = int64(1_798_185_623_000)
+	assert.Equal(t, []int64{0, 0}, eval(first, first-1000))
+	assert.Equal(t, []int64{0, 0}, eval(first, first-1000), "首断重发")
+	assert.Equal(t, []int64{1, 30_000}, eval(first+30_000, first+1000))
+	assert.Equal(t, []int64{1, 30_000}, eval(first+30_000, first+1000), "又断重发")
+
+	// Redis 里的记录 10 分钟后过期。
+	mr.FastForward(599 * time.Second)
+	assert.True(t, mr.Exists(key))
+	mr.FastForward(2 * time.Second)
+	assert.False(t, mr.Exists(key))
 }
