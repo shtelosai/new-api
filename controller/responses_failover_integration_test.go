@@ -126,6 +126,8 @@ func TestResponsesFailoverRebindsAndSkipsCoolingChannels(t *testing.T) {
 func TestResponsesFailedStreamDoesNotBindOrAppendAnotherReply(t *testing.T) {
 	for _, terminal := range []string{`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"upstream service error"}}}` + "\n\n", ""} {
 		t.Run(fmt.Sprintf("terminal-%t", terminal != ""), func(t *testing.T) {
+			// 假上游每次都断：全程控制在首次断流后 3 秒内，避免触发「持续失败停整渠道」。
+			clock := newFakeCooldownClock(t)
 			var hosts []string
 			router, name, channels := setupResponsesFailoverTest(t, relayRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 				hosts = append(hosts, req.URL.Host)
@@ -138,13 +140,25 @@ func TestResponsesFailedStreamDoesNotBindOrAppendAnotherReply(t *testing.T) {
 			assert.Contains(t, w.Body.String(), `"type":"error"`)
 			assert.NotContains(t, w.Body.String(), "}{")
 			_, cooling := service.GetChannelSoftCooldown(nil, channels[0].Id, name)
-			assert.False(t, cooling, "单次断流不冷却全局渠道，只对当前对话避让")
+			assert.False(t, cooling, "单次断流不冷却全局渠道，当前对话也先留在原渠道")
+			hosts = nil
+			requestResponsesFailover(router, name, "stream-other-1", true)
+			assert.Equal(t, []string{"channel-9700.test"}, hosts, "首断后其他对话仍走原渠道")
+
+			// 首断后的下一轮留在原渠道；这一轮在 10 分钟内又断，才让再下一轮走备用。
+			clock.Advance(time.Second)
 			hosts = nil
 			requestResponsesFailover(router, name, "stream-a", true)
-			assert.Equal(t, []string{"channel-9701.test"}, hosts, "同一对话下一轮避开原渠道走备用")
+			assert.Equal(t, []string{"channel-9700.test"}, hosts, "首断后同一对话下一轮留在原渠道")
+			clock.Advance(time.Second)
 			hosts = nil
-			requestResponsesFailover(router, name, "stream-other", true)
-			assert.Equal(t, []string{"channel-9700.test"}, hosts, "其他对话仍走原渠道")
+			requestResponsesFailover(router, name, "stream-a", true)
+			assert.Equal(t, []string{"channel-9701.test"}, hosts, "10 分钟内再断后同一对话下一轮走备用")
+			hosts = nil
+			requestResponsesFailover(router, name, "stream-other-2", true)
+			assert.Equal(t, []string{"channel-9700.test"}, hosts, "再断后其他对话仍走原渠道")
+			_, cooling = service.GetChannelSoftCooldown(nil, channels[0].Id, name)
+			assert.False(t, cooling, "再断只让当前对话避让，不冷却全局渠道")
 		})
 	}
 }
