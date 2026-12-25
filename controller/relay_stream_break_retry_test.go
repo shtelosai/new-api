@@ -661,7 +661,8 @@ func TestStreamBreakPreFirstByteFailureUnchanged(t *testing.T) {
 	}
 }
 
-// 9. 扣费：首断（stay）、又断（switch）各只结算一次，额度与旧代码完全相同。
+// 9. 扣费：首断（stay）、又断（switch）各只结算一次，token 数一致。测试模型倍率为 0，非零额度由
+// scripts/verify_channel_cooldown_real_size.py 的场景 E、H 用真实二进制核对。
 func TestStreamBreakBillingStayAndSwitchEachSettleOnce(t *testing.T) {
 	t.Run("chat_redis", func(t *testing.T) {
 		env := newCooldownPolicyEnv(t, "sb-bill-chat", 2, 5, false)
@@ -700,7 +701,6 @@ func TestStreamBreakBillingStayAndSwitchEachSettleOnce(t *testing.T) {
 		var logsAll []model.Log
 		require.NoError(t, model.LOG_DB.Where("type = ? AND model_name = ?", model.LogTypeConsume, env.modelName).Order("id asc").Find(&logsAll).Error)
 		require.Len(t, logsAll, 3, "首断 1 条 + 别对话成功 1 条 + 又断 1 条")
-		assert.Equal(t, logs1[0].Quota, logsAll[2].Quota, "首断与又断结算额度必须一致")
 		assert.Equal(t, 12, logsAll[2].PromptTokens)
 		assert.Equal(t, 7, logsAll[2].CompletionTokens)
 	})
@@ -742,7 +742,6 @@ func TestStreamBreakBillingStayAndSwitchEachSettleOnce(t *testing.T) {
 		var logsAll []model.Log
 		require.NoError(t, model.LOG_DB.Where("type = ? AND model_name = ?", model.LogTypeConsume, env.modelName).Order("id asc").Find(&logsAll).Error)
 		require.Len(t, logsAll, 3, "首断 1 条 + 别对话成功 1 条 + 又断 1 条")
-		assert.Equal(t, logs1[0].Quota, logsAll[2].Quota, "首断与又断结算额度必须一致")
 		assert.Equal(t, 15, logsAll[2].PromptTokens)
 		assert.Equal(t, 9, logsAll[2].CompletionTokens)
 	})

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -28,25 +27,11 @@ var (
 	channelStreamBreakMu        sync.Mutex
 )
 
-type int64Codec struct{}
-
-func (int64Codec) Encode(v int64) (string, error) {
-	return strconv.FormatInt(v, 10), nil
-}
-
-func (int64Codec) Decode(s string) (int64, error) {
-	return strconv.ParseInt(strings.TrimSpace(s), 10, 64)
-}
-
+// 只有没开 Redis 时才读写这份内存缓存；Redis 下只借它拼键，读写都在脚本里。
 func getChannelStreamBreakCache() *cachex.HybridCache[int64] {
 	channelStreamBreakCacheOnce.Do(func() {
 		channelStreamBreakCache = cachex.NewHybridCache[int64](cachex.HybridCacheConfig[int64]{
-			Namespace:  cachex.Namespace(channelStreamBreakCacheNamespace),
-			Redis:      common.RDB,
-			RedisCodec: int64Codec{},
-			RedisEnabled: func() bool {
-				return common.RedisEnabled && common.RDB != nil
-			},
+			Namespace: cachex.Namespace(channelStreamBreakCacheNamespace),
 			Memory: func() *hot.HotCache[string, int64] {
 				return hot.NewHotCache[string, int64](hot.LRU, channelStreamBreakCacheCapacity).
 					WithTTL(StreamBreakRepeatWindow).
@@ -58,24 +43,24 @@ func getChannelStreamBreakCache() *cachex.HybridCache[int64] {
 	return channelStreamBreakCache
 }
 
-// 一步判断同对话×渠道是否又断，记录值是上次断流时刻（Unix 毫秒）：
-//   - 无记录、解析失败或距上次已超窗口：写 now，返回 {0, 0}（首断）；
-//   - attemptStart <= last（上次断流前已在并行跑的请求）：不改记录、不续 TTL，返回 {0, 0}（算同一次）；
-//   - 其余：返回 {1, now-last}（又断），不在脚本里改记录——回包丢失时 go-redis 会重发脚本，
-//     若已写成 now，重发会把又断误判为首断。时刻由调用方随后单独更新，重复执行无害。
-const observeConversationStreamBreakScript = `local current = redis.call('GET', KEYS[1])
-local now_ms = tonumber(ARGV[1])
-local attempt_ms = tonumber(ARGV[2])
-local window_ms = tonumber(ARGV[3])
-local last_ms = current and string.match(current, '^%d+$') and tonumber(current)
-if last_ms and (now_ms - last_ms) <= window_ms then
-  if attempt_ms <= last_ms then
-    return {0, 0}
+// 一步读写同对话×渠道的断流记录，值为「上次断流毫秒:那次调用的唯一编号:判定结果」（结果 -1 首断，否则为距更早一次的毫秒数）：
+//   - 同一次调用重发（回包丢失时 go-redis 会自动重发脚本）：原样返回上次的结果，不会把又断误判为首断；
+//   - 无记录、解析失败或距上次已满窗口：写入，返回 -1（首断）；
+//   - 请求在上次断流之前就已开始（并行请求）：不改记录、不续 TTL，返回 -1（算同一次）；
+//   - 其余：写入，返回间隔（又断）。
+const observeConversationStreamBreakScript = `local now_ms, attempt_ms, window_ms = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+local l, op, r = string.match(redis.call('GET', KEYS[1]) or '', '^(%d+):(%w+):(%-?%d+)$')
+local result = -1
+if l then
+  if op == ARGV[4] then return tonumber(r) end
+  local since = now_ms - tonumber(l)
+  if since < window_ms then
+    if attempt_ms <= tonumber(l) then return -1 end
+    result = math.max(0, since)
   end
-  return {1, math.max(0, now_ms - last_ms)}
 end
-redis.call('SET', KEYS[1], ARGV[1], 'PX', window_ms)
-return {0, 0}`
+redis.call('SET', KEYS[1], ARGV[1] .. ':' .. ARGV[4] .. ':' .. string.format('%d', result), 'PX', window_ms)
+return result`
 
 // ObserveConversationStreamBreak 记录并判断同一对话在同一渠道上已写出内容后的偶发断流是否为窗口内再次断流。
 // 首断返回 repeat=false（保留原渠道粘性，避免单次抖动丢缓存）；窗口内再断返回 repeat=true 与距上次断流的间隔。
@@ -109,44 +94,34 @@ func ObserveConversationStreamBreak(c *gin.Context, channelID int, attemptStart 
 		channelSoftCooldownCacheErrors.WithLabelValues("stream_break").Inc()
 	}
 	if common.RedisEnabled && common.RDB != nil {
-		res, err := common.RDB.Eval(ctx, observeConversationStreamBreakScript,
-			[]string{cache.FullKey(key)}, nowMs, attemptMs, windowMs).Int64Slice()
-		if err == nil && len(res) != 2 {
-			err = fmt.Errorf("unexpected stream break script result len=%d", len(res))
-		}
+		sinceMs, err := common.RDB.Eval(ctx, observeConversationStreamBreakScript,
+			[]string{cache.FullKey(key)}, nowMs, attemptMs, windowMs, common.GetUUID()).Int64()
 		if err != nil {
 			failed(err)
 			return true, 0
 		}
-		if res[0] != 1 {
+		if sinceMs < 0 {
 			return false, 0
 		}
-		sinceLast = time.Duration(res[1]) * time.Millisecond
-	} else {
-		channelStreamBreakMu.Lock()
-		defer channelStreamBreakMu.Unlock()
-		lastMs, found, err := cache.GetWithContext(ctx, key)
-		if err != nil {
-			failed(err)
-			return true, 0
-		}
-		if found && nowMs-lastMs <= windowMs {
-			if attemptMs <= lastMs {
-				return false, 0
-			}
-			repeat, sinceLast = true, time.Duration(max(0, nowMs-lastMs))*time.Millisecond
-		}
-		if !repeat {
-			if err := cache.SetWithTTLContext(ctx, key, nowMs, StreamBreakRepeatWindow); err != nil {
-				failed(err)
-				return true, 0
-			}
-			return false, 0
-		}
+		return true, time.Duration(sinceMs) * time.Millisecond
 	}
-	// 又断：窗口从这次重新算，回到原渠道后很快再断能立刻再换。写失败只影响窗口起点，本次仍按又断处理。
+
+	channelStreamBreakMu.Lock()
+	defer channelStreamBreakMu.Unlock()
+	lastMs, found, err := cache.GetWithContext(ctx, key)
+	if err != nil {
+		failed(err)
+		return true, 0
+	}
+	if found && nowMs-lastMs < windowMs {
+		if attemptMs <= lastMs {
+			return false, 0
+		}
+		repeat, sinceLast = true, time.Duration(max(0, nowMs-lastMs))*time.Millisecond
+	}
 	if err := cache.SetWithTTLContext(ctx, key, nowMs, StreamBreakRepeatWindow); err != nil {
 		failed(err)
+		return true, 0
 	}
-	return true, sinceLast
+	return repeat, sinceLast
 }

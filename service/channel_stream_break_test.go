@@ -107,7 +107,7 @@ func TestObserveConversationStreamBreakRedisAndMemory(t *testing.T) {
 				fullKey = getChannelStreamBreakCache().FullKey(fmt.Sprintf("%s:%d", convKey, ch1))
 				val, err := mr.Get(fullKey)
 				require.NoError(t, err)
-				assert.Equal(t, fmt.Sprintf("%d", tFirst.UnixMilli()), val)
+				assert.True(t, strings.HasPrefix(val, fmt.Sprintf("%d:", tFirst.UnixMilli())), val)
 				mr.FastForward(2 * time.Second)
 				ttlBefore = mr.TTL(fullKey)
 			}
@@ -125,7 +125,7 @@ func TestObserveConversationStreamBreakRedisAndMemory(t *testing.T) {
 			if mr != nil {
 				val, err := mr.Get(fullKey)
 				require.NoError(t, err)
-				assert.Equal(t, fmt.Sprintf("%d", tFirst.UnixMilli()), val, "并行断流不得改写记录时刻")
+				assert.True(t, strings.HasPrefix(val, fmt.Sprintf("%d:", tFirst.UnixMilli())), "并行断流不得改写记录时刻")
 				assert.Equal(t, ttlBefore, mr.TTL(fullKey), "并行断流不得续期 TTL")
 			}
 
@@ -139,18 +139,18 @@ func TestObserveConversationStreamBreakRedisAndMemory(t *testing.T) {
 			if mr != nil {
 				val, err := mr.Get(fullKey)
 				require.NoError(t, err)
-				assert.Equal(t, fmt.Sprintf("%d", tSecond.UnixMilli()), val)
+				assert.True(t, strings.HasPrefix(val, fmt.Sprintf("%d:", tSecond.UnixMilli())), val)
 			}
 
-			// 4. 恰好等于 10 分钟边界且 attemptStart > last -> 仍算窗口内又断。
-			advance(600 * time.Second)
+			// 4. 差 1 秒满 10 分钟 -> 仍算窗口内又断。
+			advance(599 * time.Second)
 			repeatBoundary, sinceBoundary := ObserveConversationStreamBreak(newStreamBreakTestCtx(convKey), ch1, tSecond.Add(time.Second))
 			assert.True(t, repeatBoundary)
-			assert.Equal(t, 600*time.Second, sinceBoundary)
+			assert.Equal(t, 599*time.Second, sinceBoundary)
 			tThird := currentNow()
 
-			// 5. 超过 10 分钟（now - last > 窗口）-> 重新按首断处理并写入新时刻。
-			advance(601 * time.Second)
+			// 5. 满 10 分钟（与 Redis 过期时刻一致）-> 重新按首断处理并写入新时刻。
+			advance(600 * time.Second)
 			repeatExpired, sinceExpired := ObserveConversationStreamBreak(newStreamBreakTestCtx(convKey), ch1, tThird.Add(time.Second))
 			assert.False(t, repeatExpired)
 			assert.Zero(t, sinceExpired)
@@ -165,7 +165,7 @@ func TestObserveConversationStreamBreakRedisAndMemory(t *testing.T) {
 				assert.Zero(t, sinceCorrupt)
 				val, err := mr.Get(fullKey)
 				require.NoError(t, err)
-				assert.Equal(t, fmt.Sprintf("%d", currentNow().UnixMilli()), val)
+				assert.True(t, strings.HasPrefix(val, fmt.Sprintf("%d:", currentNow().UnixMilli())), val)
 			}
 
 			// 7. 即使请求 context 已取消，也使用独立 context 正常读写。
@@ -355,7 +355,7 @@ func TestObserveConversationStreamBreakConcurrentRace(t *testing.T) {
 			}
 			close(startGate2)
 			wg.Wait()
-			assert.GreaterOrEqual(t, repeatAfter.Load(), int32(1), "首断之后才开始的并发重试再断，至少一个判为又断（多个同时判为又断也只是重复写同样的避让）")
+			assert.Equal(t, int32(1), repeatAfter.Load(), "同一批并发重试只有第一个判为又断，其余在它断流前就已开始，算同一次")
 		})
 	}
 }
@@ -418,20 +418,21 @@ func TestAppendChannelSoftCooldownAdminInfoStreamBreakFields(t *testing.T) {
 func TestObserveConversationStreamBreakScriptReplayKeepsResult(t *testing.T) {
 	mr, rdb := useMiniRedisForStreamBreakTest(t)
 	const key = "stream-break-replay"
-	eval := func(now, attempt int64) []int64 {
-		res, err := rdb.Eval(context.Background(), observeConversationStreamBreakScript, []string{key}, now, attempt, 600_000).Int64Slice()
+	eval := func(op string, now, attempt int64) int64 {
+		res, err := rdb.Eval(context.Background(), observeConversationStreamBreakScript, []string{key}, now, attempt, 600_000, op).Int64()
 		require.NoError(t, err)
 		return res
 	}
 	const first = int64(1_798_185_623_000)
-	assert.Equal(t, []int64{0, 0}, eval(first, first-1000))
-	assert.Equal(t, []int64{0, 0}, eval(first, first-1000), "首断重发")
-	assert.Equal(t, []int64{1, 30_000}, eval(first+30_000, first+1000))
-	assert.Equal(t, []int64{1, 30_000}, eval(first+30_000, first+1000), "又断重发")
+	assert.Equal(t, int64(-1), eval("a", first, first-1000))
+	assert.Equal(t, int64(-1), eval("a", first, first-1000), "首断重发")
+	assert.Equal(t, int64(30_000), eval("b", first+30_000, first+1000))
+	assert.Equal(t, int64(30_000), eval("b", first+30_000, first+1000), "又断重发")
+	assert.Equal(t, int64(-1), eval("c", first+31_000, first+2000), "又断之前就在跑的另一条请求算同一次")
 
 	// Redis 里的记录 10 分钟后过期。
 	mr.FastForward(599 * time.Second)
 	assert.True(t, mr.Exists(key))
-	mr.FastForward(2 * time.Second)
+	mr.FastForward(time.Second)
 	assert.False(t, mr.Exists(key))
 }

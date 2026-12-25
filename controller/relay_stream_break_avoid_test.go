@@ -1105,7 +1105,8 @@ func TestStreamBreakLatePrimarySuccessReturnsConversationAndKeepsFailureCount(t 
 			wB := sendReq(env, tc.proto, "conv-race", true)
 			assert.Contains(t, wB.Body.String(), "写了一半")
 			adminB, _ := env.lastLogSnapshot()
-			require.Equal(t, "switch", adminB["soft_cooldown"].(map[string]interface{})["stream_break_action"], "B 应已写避让")
+			scB, _ := adminB["soft_cooldown"].(map[string]interface{})
+			assert.Equal(t, "switch", scB["stream_break_action"], "B 应已写避让")
 
 			// A 在 B 写完避让标记后才成功返回。
 			close(releaseA)
