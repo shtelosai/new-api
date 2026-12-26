@@ -216,14 +216,8 @@ func ValidateUserToken(key string) (token *Token, err error) {
 			return token, ErrTokenInvalid
 		}
 		if !token.UnlimitedQuota && token.RemainQuota <= 0 {
-			if !common.RedisEnabled {
-				token.Status = common.TokenStatusExhausted
-				err := token.SelectUpdate()
-				if err != nil {
-					common.SysLog("failed to update token status" + err.Error())
-				}
-			}
-			return token, ErrTokenInvalid
+			// 并发请求的预扣可能暂时占满余额，不能把令牌永久改成已耗尽。
+			return token, ErrTokenQuotaInsufficient
 		}
 		return token, nil
 	}

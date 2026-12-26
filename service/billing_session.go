@@ -154,7 +154,8 @@ func (s *BillingSession) Reserve(targetQuota int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.settled || s.refunded || s.trusted || targetQuota <= s.preConsumedQuota {
+	// 对话首笔可能因信任额度免预扣，换到更贵的渠道仍须按新估价校验余额。
+	if s.settled || s.refunded || (s.trusted && !s.relayInfo.IsChatRequest()) || targetQuota <= s.preConsumedQuota {
 		return nil
 	}
 
@@ -163,6 +164,12 @@ func (s *BillingSession) Reserve(targetQuota int) error {
 		return nil
 	}
 
+	if handled, err := s.tryReserveChatQuota(delta); handled {
+		if err != nil {
+			return err
+		}
+		return nil
+	}
 	if err := s.reserveFunding(delta); err != nil {
 		return err
 	}
@@ -174,6 +181,7 @@ func (s *BillingSession) Reserve(targetQuota int) error {
 	s.preConsumedQuota += delta
 	s.tokenConsumed += delta
 	s.extraReserved += delta
+	s.trusted = false
 	s.syncRelayInfo()
 	return nil
 }
@@ -223,6 +231,36 @@ func (s *BillingSession) ReserveBeforeSubmit(targetQuota int) error {
 	return nil
 }
 
+// 对话的首笔和换渠道补扣共用同一事务逻辑。实际结算与失败退款仍按已预扣总额计算。
+func (s *BillingSession) tryReserveChatQuota(amount int) (bool, *types.NewAPIError) {
+	info := s.relayInfo
+	wallet, ok := s.funding.(*WalletFunding)
+	if !ok || amount <= 0 || info.IsPlayground || !info.IsChatRequest() {
+		return false, nil
+	}
+	handled, remaining, err := model.TryReserveChatQuota(info.UserId, info.TokenId, info.TokenKey, amount)
+	if !handled {
+		return false, nil
+	}
+	switch {
+	case errors.Is(err, model.ErrTaskRetryTokenQuota):
+		err = fmt.Errorf("token quota is not enough, token remain quota: %s, need quota: %s", logger.FormatQuota(remaining), logger.FormatQuota(amount))
+		return true, types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+	case errors.Is(err, model.ErrTaskRetryWalletQuota):
+		return true, types.NewErrorWithStatusCode(errors.New("用户额度不足"), types.ErrorCodeInsufficientUserQuota, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+	case errors.Is(err, model.ErrTokenInvalid):
+		return true, types.NewErrorWithStatusCode(err, types.ErrorCodeAccessDenied, http.StatusUnauthorized, types.ErrOptionWithSkipRetry())
+	case err != nil:
+		return true, types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+	}
+	s.trusted = false
+	wallet.consumed += amount
+	s.tokenConsumed += amount
+	s.preConsumedQuota += amount
+	s.syncRelayInfo()
+	return true, nil
+}
+
 // ---------------------------------------------------------------------------
 // PreConsume — 统一预扣费入口（含信任额度旁路）
 // ---------------------------------------------------------------------------
@@ -239,6 +277,10 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 		logger.LogInfo(c, fmt.Sprintf("用户 %d 额度充足, 信任且不需要预扣费 (funding=%s)", s.relayInfo.UserId, s.funding.Source()))
 	} else if effectiveQuota > 0 {
 		logger.LogInfo(c, fmt.Sprintf("用户 %d 需要预扣费 %s (funding=%s)", s.relayInfo.UserId, logger.FormatQuota(effectiveQuota), s.funding.Source()))
+	}
+
+	if handled, err := s.tryReserveChatQuota(effectiveQuota); handled {
+		return err
 	}
 
 	// ---- 1) 预扣令牌额度 ----

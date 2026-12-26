@@ -193,9 +193,15 @@ func externalTworkOMPRoute(c *gin.Context, modelName string) (model.TworkRoutePo
 	if legacy, err := model.GetRandomSatisfiedChannelExcluding(group, modelName, 0, request.URL.Path, tokenID, nil, model.TworkRoutePolicy{}); err != nil || legacy != nil {
 		return model.TworkRoutePolicy{}, false
 	}
-	// 会话亲和还指着某个旧渠道时交给旧版流程处理（它可能按通配模型名命中），不改道。
-	if _, found := service.GetPreferredChannelByAffinity(c, modelName, group); found {
-		return model.TworkRoutePolicy{}, false
+	// 旧版的通配模型可能只通过亲和命中。仅在绑定仍符合旧版选路条件时让路，
+	// 上一轮成功写入的 OMP 绑定和失效绑定都应继续走下方的实时授权校验。
+	if id, found := service.GetPreferredChannelByAffinity(c, modelName, group); found {
+		preferred, err := model.CacheGetChannel(id)
+		if err == nil && preferred != nil && preferred.Status == common.ChannelStatusEnabled && preferred.AllowsLegacyRuntime() &&
+			channelSupportsRequestPath(preferred, request.URL.Path, modelName) &&
+			model.IsChannelEnabledForGroupModel(group, modelName, id) && model.IsChannelAllowedForToken(tokenID, modelName, id) {
+			return model.TworkRoutePolicy{}, false
+		}
 	}
 	policy := model.TworkRoutePolicy{OMPVersion: dto.TworkOMPSnapshotVersion(), ModelRoute: true, WireAPI: wire}
 	channel, err := model.GetTworkRoutedChannel(request.Context(), group, modelName, tokenID, request.URL.Path, policy, nil, 0)

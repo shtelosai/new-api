@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
@@ -13,8 +15,48 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestChatPreConsumeUsesSelectedChannelBeforeRelay(t *testing.T) {
+	saved := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(k, v string) error { saved[k] = v; return nil }))
+	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode":    `{"external-chat":"tiered_expr"}`,
+		"billing_setting.billing_expr":    `{"external-chat":"tier(\"standard\", p * 8 + c * 40)"}`,
+		"group_ratio_setting.group_ratio": `{"default":1}`,
+	}))
+	for _, tc := range []struct {
+		path    string
+		format  types.RelayFormat
+		request dto.Request
+		ratio   float64
+		want    int
+	}{
+		// 预估 88937 输入、128000 输出，未应用倍率时为 2915748 quota。
+		{"/v1/responses", types.RelayFormatOpenAIResponses, &dto.OpenAIResponsesRequest{}, 0.07, 204102},
+		{"/v1/chat/completions", types.RelayFormatOpenAI, &dto.GeneralOpenAIRequest{}, 1.5, 4373622},
+		{"/v1/messages", types.RelayFormatClaude, &dto.ClaudeRequest{}, 0, 0},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, nil)
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "external-chat")
+			common.SetContextKey(c, constant.ContextKeyChannelRatio, tc.ratio)
+			info, err := relaycommon.GenRelayInfo(c, tc.format, tc.request, nil)
+			require.NoError(t, err)
+			info.BillingRequestInput = &billingexpr.RequestInput{Body: []byte(`{}`)}
+			price, err := ModelPriceHelper(c, info, 88937, &types.TokenCountMeta{MaxTokens: 128000})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, price.QuotaToPreConsume)
+			require.NotNil(t, info.TieredBillingSnapshot)
+			assert.Equal(t, 2915748, info.TieredBillingSnapshot.EstimatedQuotaAfterGroup, "结算快照保留应用渠道倍率之前的估值")
+		})
+	}
+}
 
 func TestModelPriceHelperSets12hCacheWriteRatio(t *testing.T) {
 	modelRatios := ratio_setting.ModelRatio2JSONString()

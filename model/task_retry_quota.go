@@ -84,12 +84,8 @@ func ReserveTaskRetryQuota(userID, tokenID, subscriptionID int, tokenKey string,
 					return gorm.ErrRecordNotFound
 				}
 			}
-			result := tx.Model(&User{}).Where("id = ? AND quota >= ?", userID, amount).Update("quota", gorm.Expr("quota - ?", amount))
-			if result.Error != nil {
-				return result.Error
-			}
-			if result.RowsAffected != 1 {
-				return ErrTaskRetryWalletQuota
+			if err := reserveWalletQuotaTx(tx, userID, amount); err != nil {
+				return err
 			}
 		}
 		if tokenID > 0 {
@@ -102,17 +98,7 @@ func ReserveTaskRetryQuota(userID, tokenID, subscriptionID int, tokenKey string,
 					return gorm.ErrRecordNotFound
 				}
 			}
-			query := tx.Model(&Token{}).Where("id = ?", tokenID)
-			if !unlimited {
-				query = query.Where("remain_quota >= ?", amount)
-			}
-			result := query.Updates(map[string]any{"remain_quota": gorm.Expr("remain_quota - ?", amount), "used_quota": gorm.Expr("used_quota + ?", amount), "accessed_time": common.GetTimestamp()})
-			if result.Error != nil {
-				return result.Error
-			}
-			if result.RowsAffected != 1 {
-				return ErrTaskRetryTokenQuota
-			}
+			return reserveTokenQuotaTx(tx, tokenID, amount, unlimited)
 		}
 		return nil
 	})
@@ -126,5 +112,31 @@ func ReserveTaskRetryQuota(userID, tokenID, subscriptionID int, tokenKey string,
 		delete(batchUpdateStores[BatchUpdateTypeTokenQuota], tokenID)
 	}
 	reserved = true
+	return nil
+}
+
+func reserveWalletQuotaTx(tx *gorm.DB, userID, amount int) error {
+	result := tx.Model(&User{}).Where("id = ? AND quota >= ?", userID, amount).Update("quota", gorm.Expr("quota - ?", amount))
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrTaskRetryWalletQuota
+	}
+	return nil
+}
+
+func reserveTokenQuotaTx(tx *gorm.DB, tokenID, amount int, unlimited bool) error {
+	query := tx.Model(&Token{}).Where("id = ?", tokenID)
+	if !unlimited {
+		query = query.Where("remain_quota >= ?", amount)
+	}
+	result := query.Updates(map[string]any{"remain_quota": gorm.Expr("remain_quota - ?", amount), "used_quota": gorm.Expr("used_quota + ?", amount), "accessed_time": common.GetTimestamp()})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrTaskRetryTokenQuota
+	}
 	return nil
 }
