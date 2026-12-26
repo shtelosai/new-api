@@ -69,18 +69,39 @@ func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) types.
 	return groupRatioInfo
 }
 
+// ChatRetryQuota 按首笔请求的定价快照估算备用渠道，不能把首笔已乘过渠道倍率的预扣再乘一次。
+func ChatRetryQuota(info *relaycommon.RelayInfo, promptTokens, maxTokens int, channelRatio float64) (int, error) {
+	if snapshot := info.TieredBillingSnapshot; snapshot != nil {
+		return common.QuotaRoundStrict(float64(snapshot.EstimatedQuotaAfterGroup) * channelRatio)
+	}
+	return estimateModelQuota(info.PriceData, promptTokens, maxTokens, channelRatio)
+}
+
+func estimateModelQuota(price types.PriceData, promptTokens, maxTokens int, channelRatio float64) (int, error) {
+	if price.UsePrice {
+		quota := price.ApplyOtherRatiosToFloat(price.ModelPrice * common.QuotaPerUnit * price.GroupRatioInfo.GroupRatio * channelRatio)
+		return common.QuotaFromFloatStrict(quota)
+	}
+	preConsumedTokens := common.Max(promptTokens, common.PreConsumedQuota) + maxTokens
+	ratio := price.ModelRatio * price.GroupRatioInfo.GroupRatio * channelRatio
+	return common.QuotaFromFloatStrict(float64(preConsumedTokens) * ratio)
+}
+
 func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta) (types.PriceData, error) {
 	modelPrice, usePrice := ratio_setting.GetModelPrice(info.OriginModelName, false)
 
 	groupRatioInfo := HandleGroupRatio(c, info)
 	channelRatio := info.ChannelMeta.GetChannelRatio()
+	if info.ChannelMeta == nil && info.IsChatRequest() {
+		// 保持首轮 ChannelMeta 为空，避免 getChannel 把首次请求当作重试重新选路。
+		channelRatio = relaycommon.SelectedChannelRatio(c)
+	}
 
 	// Check if this model uses tiered_expr billing
 	if billing_setting.GetBillingMode(info.OriginModelName) == billing_setting.BillingModeTieredExpr {
 		return modelPriceHelperTiered(c, info, promptTokens, meta, groupRatioInfo, channelRatio)
 	}
 
-	var preConsumedQuota int
 	var modelRatio float64
 	var completionRatio float64
 	var cacheRatio float64
@@ -93,10 +114,6 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 	var audioCompletionRatio float64
 	var freeModel bool
 	if !usePrice {
-		preConsumedTokens := common.Max(promptTokens, common.PreConsumedQuota)
-		if meta.MaxTokens != 0 {
-			preConsumedTokens += meta.MaxTokens
-		}
 		var success bool
 		var matchName string
 		modelRatio, success, matchName = ratio_setting.GetModelRatio(info.OriginModelName)
@@ -119,12 +136,6 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 		imageRatio, _ = ratio_setting.GetImageRatio(info.OriginModelName)
 		audioRatio = ratio_setting.GetAudioRatio(info.OriginModelName)
 		audioCompletionRatio = ratio_setting.GetAudioCompletionRatio(info.OriginModelName)
-		ratio := modelRatio * groupRatioInfo.GroupRatio * channelRatio
-		quota, err := common.QuotaFromFloatStrict(float64(preConsumedTokens) * ratio)
-		if err != nil {
-			return types.PriceData{}, err
-		}
-		preConsumedQuota = quota
 	} else {
 		if meta.ImagePriceRatio != 0 {
 			modelPrice = modelPrice * meta.ImagePriceRatio
@@ -135,16 +146,13 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 	if !operation_setting.GetQuotaSetting().EnableFreeModelPreConsume {
 		// if model price or ratio is 0, do not pre-consume quota
 		if groupRatioInfo.GroupRatio == 0 || channelRatio == 0 {
-			preConsumedQuota = 0
 			freeModel = true
 		} else if usePrice {
 			if modelPrice == 0 {
-				preConsumedQuota = 0
 				freeModel = true
 			}
 		} else {
 			if modelRatio == 0 {
-				preConsumedQuota = 0
 				freeModel = true
 			}
 		}
@@ -165,19 +173,17 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 		CacheCreation5mRatio:  cacheCreationRatio5m,
 		CacheCreation1hRatio:  cacheCreationRatio1h,
 		CacheCreation12hRatio: cacheCreationRatio12h,
-		QuotaToPreConsume:     preConsumedQuota,
 	}
 	if usePrice {
 		for name, ratio := range meta.BillingRatios {
 			priceData.AddOtherRatio(name, ratio)
 		}
-		quotaToPreConsume := priceData.ApplyOtherRatiosToFloat(modelPrice * common.QuotaPerUnit * groupRatioInfo.GroupRatio * channelRatio)
-		quota, err := common.QuotaFromFloatStrict(quotaToPreConsume)
-		if err != nil {
-			return types.PriceData{}, err
-		}
-		priceData.QuotaToPreConsume = quota
 	}
+	quota, err := estimateModelQuota(priceData, promptTokens, meta.MaxTokens, channelRatio)
+	if err != nil {
+		return types.PriceData{}, err
+	}
+	priceData.QuotaToPreConsume = quota
 
 	if common.DebugEnabled {
 		logger.LogDebug(c, "model_price_helper result: %s", priceData.ToSetting())

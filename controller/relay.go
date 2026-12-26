@@ -399,6 +399,19 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = channelErr
 			break
 		}
+		if realAttempts > 0 && relayInfo.IsChatRequest() {
+			// 换到更贵的渠道先补预扣差额，失败时由外层统一退回先前的预扣。
+			target, err := helper.ChatRetryQuota(relayInfo, tokens, meta.MaxTokens, relaycommon.SelectedChannelRatio(c))
+			if err != nil {
+				newAPIError = types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
+				return
+			}
+			if target > priceData.QuotaToPreConsume {
+				if newAPIError = service.PreConsumeBilling(c, target, relayInfo); newAPIError != nil {
+					return
+				}
+			}
+		}
 		realAttempts++
 
 		addUsedChannel(c, channel.Id)

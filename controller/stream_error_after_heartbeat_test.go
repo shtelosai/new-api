@@ -604,20 +604,49 @@ func TestStreamErrorAfterRealContentRemainsCommittedAndDoesNotFailover(t *testin
 }
 
 func TestStreamErrorAfterHeartbeatPreConsumeAndRefundOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		backupRatio float64
+		balance     int
+		wantDebits  []int
+	}{
+		{"同价只扣一次", 1, 100000, []int{564, 564}},
+		{"高价只补差额", 2, 100000, []int{564, 1128}},
+		{"余额不足不发高价渠道", 2, 800, []int{564}},
+		{"首笔免预扣仍需核对高价备用余额", 10_000, 5_100_000, []int{0}},
+		{"首笔免预扣切到付费备用只预留一次", 2, 5_100_000, []int{0, 1128}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testStreamRetryBilling(t, tc.backupRatio, tc.balance, tc.wantDebits)
+		})
+	}
+}
+
+func testStreamRetryBilling(t *testing.T, backupRatio float64, initQuota int, wantDebits []int) {
+	t.Helper()
+	// 模型倍率 1，默认输入预估下限 500 加上请求的 64 个输出 token。
+	oldCount, oldMin := constant.CountToken, common.PreConsumedQuota
+	constant.CountToken, common.PreConsumedQuota = false, 500
+	t.Cleanup(func() { constant.CountToken, common.PreConsumedQuota = oldCount, oldMin })
 	modelName := uniqueRelaySoftCooldownModelName("claude-hb-billing-refund")
 	channels := setupRelaySoftCooldownChannels(t, modelName, 2, 3, 5)
+	// 公共夹具默认是免费渠道，验证预扣与退款必须明确选用付费渠道。
+	for i, ratio := range []float64{1, backupRatio} {
+		channels[i].Ratio = common.GetPointer(ratio)
+		require.NoError(t, model.DB.Model(channels[i]).Update("ratio", ratio).Error)
+	}
+	model.InitChannelCache()
 	t.Setenv("LOG_SQL_DSN", "")
 	require.NoError(t, model.InitLogDB())
 	require.NoError(t, model.DB.AutoMigrate(&model.User{}, &model.Token{}, &model.UserSubscription{}))
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(fmt.Sprintf(`{"%s":1}`, modelName)))
 
-	const initQuota = 100000
 	user := &model.User{Id: 9101, Username: "hb-billing-user", Quota: initQuota, Status: common.UserStatusEnabled, Group: "default"}
 	token := &model.Token{Id: 9201, UserId: user.Id, Name: "hb-billing-token", Key: "sk-hb-billing", Status: common.TokenStatusEnabled, RemainQuota: initQuota}
 	require.NoError(t, model.DB.Create(user).Error)
 	require.NoError(t, model.DB.Create(token).Error)
 
-	var quotasDuringAttempts []int
+	var debits []int
 	w, hosts := runStreamRelayWithHeartbeat(t, types.RelayFormatClaude, modelName, channels[0], func(c *gin.Context) {
 		c.Set("id", user.Id)
 		c.Set("token_id", token.Id)
@@ -628,7 +657,7 @@ func TestStreamErrorAfterHeartbeatPreConsumeAndRefundOnce(t *testing.T) {
 	}, func(c *gin.Context, _ string, _ int) upstreamReply {
 		var u model.User
 		require.NoError(t, model.DB.First(&u, user.Id).Error)
-		quotasDuringAttempts = append(quotasDuringAttempts, u.Quota)
+		debits = append(debits, initQuota-u.Quota)
 		require.NoError(t, helper.PingData(c))
 		return upstreamReply{
 			status: http.StatusServiceUnavailable,
@@ -636,10 +665,8 @@ func TestStreamErrorAfterHeartbeatPreConsumeAndRefundOnce(t *testing.T) {
 		}
 	})
 
-	assert.Equal(t, []string{"channel-9700.test", "channel-9701.test"}, hosts)
-	require.Len(t, quotasDuringAttempts, 2)
-	assert.Less(t, quotasDuringAttempts[0], initQuota, "应执行真实预扣")
-	assert.Equal(t, quotasDuringAttempts[0], quotasDuringAttempts[1], "跨渠道重试只预扣一次")
+	assert.Equal(t, []string{"channel-9700.test", "channel-9701.test"}[:len(wantDebits)], hosts)
+	assert.Equal(t, wantDebits, debits)
 	assertValidSSEFrames(t, w.Body.String())
 
 	var gotUser model.User
@@ -653,7 +680,7 @@ func TestStreamErrorAfterHeartbeatPreConsumeAndRefundOnce(t *testing.T) {
 			return false
 		}
 		return gotUser.Quota == initQuota && gotToken.RemainQuota == initQuota
-	}, 3*time.Second, 10*time.Millisecond, "预扣一次、失败退回一次，用户与令牌额度应还原")
+	}, 3*time.Second, 10*time.Millisecond, "全部失败后只退一次，用户与令牌额度应还原")
 }
 
 func TestStreamErrorAfterRealTimerHeartbeatOverHTTP(t *testing.T) {

@@ -197,6 +197,19 @@ type RelayInfo struct {
 	*TaskRelayInfo
 }
 
+// IsChatRequest 对应外部调用与桌面端共用的三种对话协议。
+func (info *RelayInfo) IsChatRequest() bool {
+	return info.RelayMode == relayconstant.RelayModeChatCompletions || info.RelayMode == relayconstant.RelayModeResponses || info.RelayFormat == types.RelayFormatClaude
+}
+
+// SelectedChannelRatio 选路时已经写入倍率，首轮预扣时尚未初始化 ChannelMeta。
+func SelectedChannelRatio(c *gin.Context) float64 {
+	if ratio, ok := common.GetContextKeyType[float64](c, constant.ContextKeyChannelRatio); ok && ratio >= 0 {
+		return ratio
+	}
+	return 1
+}
+
 func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	channelType := common.GetContextKeyInt(c, constant.ContextKeyChannelType)
 	paramOverride := common.GetContextKeyStringMap(c, constant.ContextKeyChannelParamOverride)
@@ -218,12 +231,7 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 		UpstreamModelName:    common.GetContextKeyString(c, constant.ContextKeyOriginalModel),
 		IsModelMapped:        false,
 		SupportStreamOptions: false,
-	}
-	if channelRatio, ok := common.GetContextKeyType[float64](c, constant.ContextKeyChannelRatio); ok && channelRatio >= 0 {
-		channelMeta.ChannelRatio = &channelRatio
-	} else {
-		channelRatio := 1.0
-		channelMeta.ChannelRatio = &channelRatio
+		ChannelRatio:         common.GetPointer(SelectedChannelRatio(c)),
 	}
 
 	if channelType == constant.ChannelTypeAzure {

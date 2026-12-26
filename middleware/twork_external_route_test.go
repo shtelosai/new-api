@@ -82,6 +82,87 @@ func TestExternalRequestShouldUseOMPRouteWhenModelOnlyHasOMPChannel(t *testing.T
 	assert.Equal(t, "responses", result.WireAPI)
 }
 
+func TestExternalKeyRemainsValidAfterTemporaryZeroBalance(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	setupDistributorTokenAffinityDB(t)
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
+	require.NoError(t, model.DB.AutoMigrate(&model.Token{}, &model.User{}))
+	user := model.User{Username: "external", Group: "default", Status: common.UserStatusEnabled, Quota: 100}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "externaltest", RemainQuota: 0, Status: common.TokenStatusEnabled}
+	require.NoError(t, model.DB.Create(&token).Error)
+	router := gin.New()
+	router.POST("/v1/responses", TokenAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	send := func(key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		req.Header.Set("Authorization", "Bearer sk-"+key)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+	assert.Equal(t, http.StatusUnauthorized, send("invalid").Code)
+	blocked := send(token.Key)
+	require.Equal(t, http.StatusForbidden, blocked.Code)
+	assert.Contains(t, blocked.Body.String(), "insufficient_user_quota")
+	// 前一条请求结算退回差额，下一次请求无需重置密钥或手工启用令牌。
+	require.NoError(t, model.DB.Model(&token).Update("remain_quota", 10).Error)
+	assert.Equal(t, http.StatusNoContent, send(token.Key).Code)
+}
+
+func TestExternalResponsesRecheckAffinityOnFollowUp(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	setupDistributorTokenAffinityDB(t)
+	const name = "gpt-omp-only"
+	seedOMPChannel(t, 7701, name, "responses", "openai", 77)
+	seedOMPChannel(t, 7702, name, "responses", "openai", 78)
+	seedOMPChannel(t, 7703, name, "chat-completions", "aiand", 77)
+	seedDistributorChannel(t, 7704, "another-model", 10)
+	seedOMPChannel(t, 7705, name, "responses", "openai", 77)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", 7705).Update("priority", 1).Error)
+	model.InitChannelCache()
+	for _, tc := range []struct {
+		name               string
+		bound, token, want int
+	}{
+		// 同一会话继续使用上一轮成功的低优先级渠道，失效的绑定才重新选路。
+		{"same session", 7705, 77, 7705},
+		{"another token", 7702, 77, 7701},
+		{"wrong protocol", 7703, 77, 7701},
+		{"legacy binding for another model", 7704, 77, 7701},
+		{"deleted channel", 7799, 77, 7701},
+		{"no grant", 7701, 79, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seedAffinityChannel(t, name, "default", t.Name(), tc.bound)
+			body := `{"model":"` + name + `","prompt_cache_key":"` + t.Name() + `"}`
+			status := http.StatusOK
+			if tc.want == 0 {
+				status = http.StatusServiceUnavailable
+			}
+			result := requestRuntimeRoute(t, tc.token, "default", "/v1/responses", body, status, nil)
+			assert.Equal(t, tc.want, result.ChannelID)
+		})
+	}
+}
+
+func TestExternalResponsesKeepLegacyWildcardAffinity(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	setupDistributorTokenAffinityDB(t)
+	// 直查选路只找精确模型名，通配旧渠道只有通过会话绑定才能命中。
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
+	common.MemoryCacheEnabled = false
+	const name = "gpt-4-gizmo-test"
+	seedDistributorChannel(t, 7801, "gpt-4-gizmo-*", 0)
+	seedOMPChannel(t, 7802, name, "responses", "openai", 78)
+	require.NoError(t, model.DB.Create(&model.TokenModelChannel{TokenId: 78, ModelId: name, ChannelId: 7801}).Error)
+	seedAffinityChannel(t, name, "default", t.Name(), 7801)
+	body := `{"model":"` + name + `","prompt_cache_key":"` + t.Name() + `"}`
+	result := requestRuntimeRoute(t, 78, "default", "/v1/responses", body, http.StatusOK, nil)
+	assert.Equal(t, 7801, result.ChannelID)
+}
+
 func TestExternalRequestShouldMatchOMPWireToRequestPath(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	setupDistributorTokenAffinityDB(t)
