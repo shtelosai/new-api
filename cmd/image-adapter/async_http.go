@@ -47,6 +47,9 @@ func (s *Server) serveAsync(w http.ResponseWriter, r *http.Request, parts []stri
 			writeAsyncError(w, asyncError(400, "invalid_request_error", "请求体超过限制", false))
 			return
 		}
+		// 解析、校验和入库要占请求体好几倍的内存，逐个来；几张带大参考图的任务同时到会撑爆进程。
+		s.Async.intake.Lock()
+		defer s.Async.intake.Unlock()
 		// n、回调地址和其他未声明参数必须拒绝，不能静默丢弃用户要求。
 		var fields map[string]any
 		if common.Unmarshal(body, &fields) != nil || fields == nil {

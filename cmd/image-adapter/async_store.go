@@ -99,6 +99,7 @@ type AsyncManager struct {
 	subMu       sync.Mutex
 	subCalls    sync.WaitGroup
 	subActive   map[string]string
+	intake      sync.Mutex
 	start       sync.Once
 	close       sync.Once
 	closeErr    error
@@ -288,6 +289,9 @@ func (m *AsyncManager) create(route string, request *AsyncRequest) (*asyncTask, 
 	return &task, nil
 }
 
+// concurrencyLimited 由生成期间一直占内存的上游实现；名额用完时任务留在队列里。
+type concurrencyLimited interface{ concurrency() int }
+
 // nextTransfers 取待提交和待下载的任务；这些步骤持有整张图片，并发受 workers 限制。
 func (m *AsyncManager) nextTransfers() ([]asyncTask, error) {
 	if time.Since(m.lastCleanup) >= time.Hour {
@@ -310,11 +314,16 @@ func (m *AsyncManager) nextTransfers() ([]asyncTask, error) {
 	for _, route := range m.subActive {
 		counts[route]++
 	}
+	for name, route := range m.routes {
+		if p, ok := route.AsyncProvider.(*OpenAIImages); ok {
+			counts[name] = p.active()
+		}
+	}
 	for _, task := range candidates {
 		if _, active := m.subActive[task.Key]; active {
 			continue
 		}
-		if p, ok := m.routes[task.Route].AsyncProvider.(*Sub2API); ok && task.Status == "queued" {
+		if p, ok := m.routes[task.Route].AsyncProvider.(concurrencyLimited); ok && task.Status == "queued" {
 			if counts[task.Route] >= p.concurrency() {
 				continue
 			}
@@ -384,7 +393,18 @@ func (m *AsyncManager) failWithUpstream(task *asyncTask, code string, unknown, r
 	task.Retryable = retryable && task.ProviderTaskID == ""
 	task.UpstreamStatus = upstreamStatus
 	task.UpstreamMessage = upstreamMessage
-	return m.save(task)
+	if err := m.save(task); err != nil {
+		return err
+	}
+	m.releaseInline(task)
+	return nil
+}
+
+// releaseInline 在任务结束并落库后放掉内存里的图片；没存上时留着，下一轮还要用。
+func (m *AsyncManager) releaseInline(task *asyncTask) {
+	if inline, ok := m.routes[task.Route].AsyncProvider.(inlineResultProvider); ok {
+		inline.ReleaseInlineResult(task.JobID)
+	}
 }
 
 func (m *AsyncManager) advance(ctx context.Context, task *asyncTask) error {
@@ -395,7 +415,12 @@ func (m *AsyncManager) advance(ctx context.Context, task *asyncTask) error {
 	if !ok || route.AsyncProvider == nil {
 		return m.fail(task, "image_route_unavailable", task.Status != "queued", task.Status == "queued")
 	}
-	if time.Now().Unix() >= task.DeadlineAt {
+	deadline := task.DeadlineAt
+	if _, inline := route.AsyncProvider.(*OpenAIImages); inline && task.Status == "queued" {
+		// 排队太久、剩余时间不够生成一张就不提交，免得上游出了图却已过期作废。
+		deadline -= int64(openAIImagesSubmitWindow.Seconds())
+	}
+	if time.Now().Unix() >= deadline {
 		if _, local := route.AsyncProvider.(*Sub2API); local && task.Status == "queued" {
 			return m.fail(task, "sub2api_submit_rejected", false, true)
 		}
@@ -582,9 +607,7 @@ func (m *AsyncManager) advance(ctx context.Context, task *asyncTask) error {
 		if err = m.save(task); err != nil {
 			return err
 		}
-		if inline, ok := route.AsyncProvider.(inlineResultProvider); ok {
-			inline.ReleaseInlineResult(task.ProviderTaskID)
-		}
+		m.releaseInline(task)
 		return nil
 	}
 	return nil

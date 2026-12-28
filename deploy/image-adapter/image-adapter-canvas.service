@@ -19,6 +19,8 @@ ProtectSystem=strict
 ProtectHome=yes
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# 快到上限时 Go 先主动回收，不等系统来杀
+Environment=GOMEMLIMIT=850MiB
 MemoryMax=1G
 CPUQuota=200%
 LimitNOFILE=4096

@@ -80,6 +80,21 @@ New API 新增类型 1 渠道：Base URL `http://100.88.103.99:8320/apimart`，�
 
 本改动无网关 DDL，不改变旧同步接口或 Kie/APIMart 协议。
 
+### 画布生图路由（openai_images）
+
+`config.canvas.example.json` 用独立进程部署（8322），上游只有同步接口，生成的几十秒里参考图和成品都在内存里，
+所以内存靠四处限制，改其中一处前先压测：
+
+- `max_concurrent`：每路由同时生成的张数，省略或 0 默认 10，允许 1–32。满了的任务留在队列里等；已出图、没落盘的也占名额。
+  排队到剩余时间不足 200 秒的任务按 `image_task_timeout` 失败，不再提交上游。
+- 成品最多同时读进内存 2 张，其余停在上游连接里，前一张落盘后再读。
+- `workers` 设 2：这条路由的提交和落盘只用本机 CPU，加大不会更快，只会多占内存。
+- 创建任务时逐个解析请求体（所有异步路由都一样）。
+
+任务结束后不论成败都马上放掉图片。1 GB 上限、4 路提交、40 张任务的压测里，每张带 4 张 4 MB 参考图或成品 48 MB，
+进程最高约 800 MB。上游回 200 却没有图时记 `image_result_invalid`，并把上游原话存进任务的 `upstream_message`；
+网络失败和 170 秒超时记 `openai_images_failed`，同一字段写明是哪一种。
+
 新增协议与上面的旧同步兼容协议分开。原 `config.example.json` 无需修改，旧 generations/edits、并发配额、超时和返回结构均保持原样。`config.async.example.json` 提供独立 Kie/APIMart 路由；只有 `async.enabled=true` 且对应供应商 `async_enabled=true` 时开放新接口。部署应在保留现有配置的基础上合并新增项，不能直接覆盖旧渠道配置。
 
 | 方法 | 路径 | 结果 |
