@@ -27,7 +27,8 @@ type openRouterRequestReasoning struct {
 	Exclude   bool   `json:"exclude,omitempty"`
 }
 
-func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOpenAIRequest) (*dto.ClaudeRequest, error) {
+// OpenAIChatRequestToClaudeMessages 的 replayReasoning 为真时，把历史助手消息的 reasoning_content 转成 thinking 块带给上游。
+func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOpenAIRequest, replayReasoning bool) (*dto.ClaudeRequest, error) {
 	claudeTools := make([]any, 0, len(textRequest.Tools))
 
 	for _, tool := range textRequest.Tools {
@@ -243,6 +244,11 @@ func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOp
 		if message.Role == "assistant" && message.ToolCalls != nil {
 			fmtMessage.ToolCalls = message.ToolCalls
 		}
+		if replayReasoning && message.Role == "assistant" {
+			if text := message.GetReasoningContent(); text != "" {
+				fmtMessage.ReasoningContent = &text
+			}
+		}
 		if lastMessage.Role == message.Role && lastMessage.Role != "tool" {
 			if lastMessage.IsStringContent() && message.IsStringContent() {
 				previousToolCalls := lastMessage.ParseToolCalls()
@@ -260,6 +266,10 @@ func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOp
 					fmtMessage.SetToolCalls(append(previousToolCalls, currentToolCalls...))
 				} else {
 					fmtMessage.SetStringContent(strings.Trim(fmt.Sprintf("%s %s", lastMessage.StringContent(), message.StringContent()), "\""))
+				}
+				if previous, current := lastMessage.GetReasoningContent(), fmtMessage.GetReasoningContent(); previous != "" {
+					merged := strings.TrimSuffix(previous+"\n"+current, "\n")
+					fmtMessage.ReasoningContent = &merged
 				}
 				formatMessages = formatMessages[:len(formatMessages)-1]
 			}
@@ -346,7 +356,7 @@ func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOp
 					Content:   message.Content,
 				},
 			}
-		} else if message.IsStringContent() && message.ToolCalls == nil {
+		} else if message.IsStringContent() && message.ToolCalls == nil && message.ReasoningContent == nil {
 			text := message.StringContent()
 			if text == "" {
 				text = "..."
@@ -354,6 +364,9 @@ func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOp
 			claudeMessage.Content = text
 		} else {
 			claudeMediaMessages := make([]dto.ClaudeMediaMessage, 0)
+			if message.ReasoningContent != nil {
+				claudeMediaMessages = append(claudeMediaMessages, dto.ClaudeMediaMessage{Type: "thinking", Thinking: message.ReasoningContent})
+			}
 			for _, mediaMessage := range message.ParseContent() {
 				switch mediaMessage.Type {
 				case "text":

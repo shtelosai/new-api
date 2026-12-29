@@ -81,8 +81,8 @@ const (
 	ContextKeyUpstreamFailedAfterCommit ContextKey = "upstream_failed_after_commit"
 	// 写出正文后断流在发错误帧前触发的回调 func(*types.NewAPIError)，确保客户端收到错误前已完成计数，并已定好下一轮留在原渠道还是避让。
 	ContextKeyOnUpstreamFailedAfterCommit ContextKey = "on_upstream_failed_after_commit"
-	// 向量响应已完整读取并校验；下游读完即断开不应丢失渠道恢复确认。
-	ContextKeyEmbeddingResponseComplete ContextKey = "embedding_response_complete"
+	// 非流式回复已确认完整（带结束标志），开始写给下游时客户端仍在；下游读完即断开不应丢失渠道恢复确认。
+	ContextKeyNonStreamResponseComplete ContextKey = "non_stream_response_complete"
 	// 选路时所有候选都在冷却，本次已经放行过一个最早到期的渠道试一次。
 	ContextKeyCoolingFallbackUsed ContextKey = "cooling_fallback_used"
 

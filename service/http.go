@@ -47,6 +47,14 @@ func ShouldCopyUpstreamHeader(c *gin.Context, k string, v []string) bool {
 	return true
 }
 
+// MarkNonStreamResponseComplete 由处理函数在确认上游回复完整（带结束标志）后、写给下游前调用。
+// Nginx/客户端收到 Content-Length 指定的最后一字节后可能立即断开，写完再判断就分不清是正常收完还是中途放弃。
+func MarkNonStreamResponseComplete(c *gin.Context) {
+	if c.Request != nil && c.Request.Context().Err() == nil {
+		common.SetContextKey(c, constant.ContextKeyNonStreamResponseComplete, true)
+	}
+}
+
 func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 	if c.Writer == nil {
 		return

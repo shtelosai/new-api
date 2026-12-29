@@ -331,6 +331,9 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		c.Set("claude_web_search_requests", claudeResponse.Usage.ServerToolUse.WebSearchRequests)
 	}
 
+	if claudeResponse.StopReason != "" {
+		service.MarkNonStreamResponseComplete(c)
+	}
 	service.IOCopyBytesGracefully(c, httpResp, responseData)
 	return nil
 }

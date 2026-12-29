@@ -78,7 +78,7 @@ func resetAttemptStreamState(c *gin.Context) {
 		constant.ContextKeyClaudeStreamGateActive, constant.ContextKeyClaudeStreamCommitted,
 		constant.ContextKeyOpenAIStreamGateActive, constant.ContextKeyOpenAIStreamCommitted,
 		constant.ContextKeyTworkResponsesStreamCommitted, constant.ContextKeyUpstreamFailedAfterCommit,
-		constant.ContextKeyEmbeddingResponseComplete,
+		constant.ContextKeyNonStreamResponseComplete,
 	} {
 		common.SetContextKey(c, key, false)
 	}
@@ -616,14 +616,15 @@ func relayRequestContextDone(c *gin.Context) bool {
 // relayUpstreamFinished 这次上游是否真的完整回完：客户端读到结尾就断开很常见（桌面端就是），
 // 不能因此不确认试探成功、不记新渠道的会话粘性；但客户端中途放弃时上游未必正常，不能据此算成功。
 func relayUpstreamFinished(c *gin.Context, info *relaycommon.RelayInfo) bool {
-	if common.GetContextKeyBool(c, constant.ContextKeyEmbeddingResponseComplete) {
-		return true
-	}
 	if !relayRequestContextDone(c) {
 		return true
 	}
-	// 非流式没有统一的完成标记（如语音合成读正文出错仍返回成功），客户端已走时保守不算。
-	if !info.IsStream || info.StreamStatus == nil || info.StreamStatus.EndError != nil || info.StreamStatus.HasErrors() {
+	if !info.IsStream {
+		// 前面的 Nginx 收到 Content-Length 指定的最后一字节就断开，此时还在结算；处理函数确认过完整回复的有标记。
+		// 没有标记的（如语音合成读出错、上游 200 里包着错误仍返回成功）保守不算。
+		return common.GetContextKeyBool(c, constant.ContextKeyNonStreamResponseComplete)
+	}
+	if info.StreamStatus == nil || info.StreamStatus.EndError != nil || info.StreamStatus.HasErrors() {
 		return false
 	}
 	switch info.StreamStatus.EndReason {

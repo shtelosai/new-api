@@ -786,3 +786,52 @@ func TestGeminiToOpenAIChatPreservesTextAlongsideToolCalls(t *testing.T) {
 		})
 	}
 }
+
+// P-000907：工具循环中途从别的渠道换到 DeepSeek 官方时，官方认不出别家的工具调用 ID，历史思考必须带过去。
+func TestConvertRequestOpenAIChatToClaudeReplaysReasoningOnlyForDeepSeekOfficial(t *testing.T) {
+	const raw = `{"model":"deepseek-flash","messages":[
+		{"role":"user","content":"整理记忆"},
+		{"role":"assistant","content":"","reasoning_content":"先读文件","tool_calls":[{"id":"call_a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.md\"}"}}]},
+		{"role":"tool","tool_call_id":"call_a","content":"内容"},
+		{"role":"assistant","content":"","reasoning_content":"","tool_calls":[{"id":"call_b","type":"function","function":{"name":"read_file","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"call_b","content":"内容"},
+		{"role":"assistant","content":"读完了","reasoning_content":"可以回答"},
+		{"role":"user","content":"继续"},
+		{"role":"assistant","content":"第一段","reasoning_content":"想法一"},
+		{"role":"assistant","content":"第二段","tool_calls":[{"id":"call_c","type":"function","function":{"name":"read_file","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"call_c","content":"内容"}
+	]}`
+	for _, tc := range []struct {
+		name, baseURL string
+		want          []string
+	}{
+		{"DeepSeek 官方", "https://api.deepseek.com/anthropic", []string{"thinking:先读文件", "text", "tool_use:call_a", "text", "tool_use:call_b", "thinking:可以回答", "text", "thinking:想法一", "text", "tool_use:call_c"}},
+		{"其他渠道不带", "https://api.anthropic.com", []string{"text", "tool_use:call_a", "text", "tool_use:call_b", "text", "tool_use:call_c"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req dto.GeneralOpenAIRequest
+			require.NoError(t, common.UnmarshalJsonStr(raw, &req))
+			info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAI, ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: tc.baseURL}}
+			result, err := ConvertRequest(nil, info, types.RelayFormatClaude, &req)
+			require.NoError(t, err)
+			var got []string
+			for _, message := range result.Value.(*dto.ClaudeRequest).Messages {
+				blocks, ok := message.Content.([]dto.ClaudeMediaMessage)
+				if message.Role != "assistant" || !ok {
+					continue
+				}
+				for _, block := range blocks {
+					switch block.Type {
+					case "thinking":
+						got = append(got, "thinking:"+*block.Thinking)
+					case "tool_use":
+						got = append(got, "tool_use:"+block.Id)
+					default:
+						got = append(got, block.Type)
+					}
+				}
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}

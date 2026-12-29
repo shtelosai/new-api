@@ -453,10 +453,9 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		responseBody = geminiRespStr
 	}
 
-	// 此时已完整读完、解析并排除上游错误。Nginx/客户端可能在收到
-	// Content-Length 指定的最后一字节后立即断开，须在写出前记录完成事实。
-	if info.RelayMode == relayconstant.RelayModeEmbeddings && c.Request.Context().Err() == nil {
-		common.SetContextKey(c, constant.ContextKeyEmbeddingResponseComplete, true)
+	// 对话要有结束原因才算完整：有的上游 200 里只回一个没有 type 的错误，会漏过上面的检查。
+	if info.RelayMode == relayconstant.RelayModeEmbeddings || (len(simpleResponse.Choices) > 0 && simpleResponse.Choices[0].FinishReason != "") {
+		service.MarkNonStreamResponseComplete(c)
 	}
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 

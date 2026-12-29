@@ -29,7 +29,7 @@ func TestClaudeConversionStopParameters(t *testing.T) {
 			var result *dto.ClaudeRequest
 			require.NotPanics(t, func() {
 				var err error
-				result, err = OpenAIChatRequestToClaudeMessages(nil, dto.GeneralOpenAIRequest{Model: "claude-test", Stop: tc.value, Messages: []dto.Message{{Role: "user", Content: "hello"}}})
+				result, err = OpenAIChatRequestToClaudeMessages(nil, dto.GeneralOpenAIRequest{Model: "claude-test", Stop: tc.value, Messages: []dto.Message{{Role: "user", Content: "hello"}}}, false)
 				require.NoError(t, err)
 			})
 			require.NotNil(t, result)
@@ -53,7 +53,7 @@ func TestClaudeConversionMergesAllAdjacentToolCalls(t *testing.T) {
 			if tc.name == "text between calls" {
 				req.Messages = append(req.Messages[:2], append([]dto.Message{{Role: "assistant", Content: "middle"}}, req.Messages[2:]...)...)
 			}
-			result, err := OpenAIChatRequestToClaudeMessages(nil, req)
+			result, err := OpenAIChatRequestToClaudeMessages(nil, req, false)
 			require.NoError(t, err)
 			wire, err := common.Marshal(result)
 			require.NoError(t, err)

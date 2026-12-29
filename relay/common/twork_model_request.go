@@ -20,8 +20,9 @@ func IsTworkModelRoute(c *gin.Context) bool {
 	return common.GetContextKeyString(c, constant.ContextKeyTworkRouteModel) != ""
 }
 
-// DeepSeek 官方 Responses API 只按自己生成的 call_id 服务端恢复思考，工具轮中途跨渠道切入时要求回传当前轮明文 reasoning_text。
-func deepSeekOfficialRequiresCurrentTurnReasoningText(baseURL string) bool {
+// IsDeepSeekOfficial 判断上游是否 DeepSeek 官方。官方只按自己生成的工具调用 ID 在服务端恢复思考，
+// 工具轮中途从别的渠道换过来时必须回传明文思考，否则报 400（Responses 与 Anthropic 接口都是）。
+func IsDeepSeekOfficial(baseURL string) bool {
 	parsed, err := url.Parse(strings.TrimSpace(baseURL))
 	return err == nil && strings.EqualFold(parsed.Hostname(), "api.deepseek.com")
 }
@@ -60,7 +61,7 @@ func BuildTworkModelRequest(c *gin.Context, info *RelayInfo) ([]byte, error) {
 		}
 		// 原生加密思考和响应 ID 只属于原渠道；公开消息及工具调用配对仍保留。
 		if input, ok := body["input"].([]any); ok {
-			keepCurrentTurnReasoning := deepSeekOfficialRequiresCurrentTurnReasoningText(info.ChannelBaseUrl)
+			keepCurrentTurnReasoning := IsDeepSeekOfficial(info.ChannelBaseUrl)
 			lastUserIndex := -1
 			if keepCurrentTurnReasoning {
 				for i, value := range input {

@@ -425,7 +425,7 @@ func convertClaudeRequestToOpenAI(_ *gin.Context, info *relaycommon.RelayInfo, r
 	return claudemessages.ClaudeMessagesRequestToOpenAIChat(*claudeRequest, info)
 }
 
-func convertOpenAIRequestToClaude(c *gin.Context, _ *relaycommon.RelayInfo, request any) (any, error) {
+func convertOpenAIRequestToClaude(c *gin.Context, info *relaycommon.RelayInfo, request any) (any, error) {
 	openAIRequest, ok := request.(*dto.GeneralOpenAIRequest)
 	if !ok {
 		if value, ok := request.(dto.GeneralOpenAIRequest); ok {
@@ -435,7 +435,9 @@ func convertOpenAIRequestToClaude(c *gin.Context, _ *relaycommon.RelayInfo, requ
 	if openAIRequest == nil {
 		return nil, fmt.Errorf("expected OpenAI chat completions request, got %T", request)
 	}
-	return oaichat.OpenAIChatRequestToClaudeMessages(c, *openAIRequest)
+	// Anthropic 自己的模型要求思考块带签名，OpenAI 格式带不了，只对 DeepSeek 官方回传。
+	replayReasoning := info != nil && info.ChannelMeta != nil && relaycommon.IsDeepSeekOfficial(info.ChannelBaseUrl)
+	return oaichat.OpenAIChatRequestToClaudeMessages(c, *openAIRequest, replayReasoning)
 }
 
 func convertGeminiRequestToOpenAI(_ *gin.Context, info *relaycommon.RelayInfo, request any) (any, error) {
