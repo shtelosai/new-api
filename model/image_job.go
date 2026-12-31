@@ -157,12 +157,9 @@ func (r ImageJobRequest) Price() (int, int) {
 // 已发布的客户端和 tbackend 要求它等于这组数，不相等就拒收图片，所以改售价时不能动它。
 var ImageJobLegacyPrices = map[string]int{"1k": 30, "2k": 40, "4k": 80}
 
-// ChannelQuality 是提交给渠道的画质：对话生图按固定价收费，1k、2k 最高 medium，4k 最高 high，避免高画质亏本。
+// ChatQuality 是对话生图提交给渠道的画质：按固定价收费，1k、2k 最高 medium，4k 最高 high，避免高画质亏本。
 // 没填时 2.6 按 medium（上游默认 auto，成本不固定）；2.5 的 Kie 和 sub2api 不接受该参数，保持不传。
-func (r ImageJobRequest) ChannelQuality(version string) string {
-	if r.Model != "" {
-		return r.Quality
-	}
+func (r ImageJobRequest) ChatQuality(version string) string {
 	switch r.Quality {
 	case "":
 		if version == "2.6" {
@@ -359,7 +356,7 @@ func imageJobChannels(db *gorm.DB, tokenID int, r ImageJobRequest) ([]*Channel, 
 		if provider == "sub2api" && (r.Resolution != "1k" || len(r.ImageURLs) != 0 || r.MaskURL != "" || r.Quality != "" || r.OutputCompression != nil || !stringsIn([]string{"", "png"}, r.OutputFormat) || r.Background == "transparent" || !common.Sub2APIImageRatio(r.Size)) {
 			continue
 		}
-		// supergpt 走同步 Images 接口：不支持透明背景、压缩和非 PNG 输出；画质由 ChannelQuality 封顶，不会超过它支持的 high。
+		// supergpt 走同步 Images 接口：不支持透明背景、压缩和非 PNG 输出；画质由 ChatQuality 封顶，不会超过它支持的 high。
 		if provider == "supergpt" && (r.Background == "transparent" || r.OutputCompression != nil || !stringsIn([]string{"", "png"}, r.OutputFormat)) {
 			continue
 		}

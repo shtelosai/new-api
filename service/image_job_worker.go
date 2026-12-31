@@ -253,11 +253,15 @@ func (s *ImageJobService) submit(ctx context.Context, job *model.ImageJob, r mod
 	if r.OutputCompression != nil {
 		body["output_compression"] = *r.OutputCompression
 	}
-	version, err := ch.ImageJobVersion()
-	if err != nil {
-		return err
+	quality := r.Quality
+	if r.Model == "" {
+		version, err := ch.ImageJobVersion()
+		if err != nil {
+			return err
+		}
+		quality = r.ChatQuality(version)
 	}
-	if quality := r.ChannelQuality(version); quality != "" {
+	if quality != "" {
 		body["quality"] = quality
 	}
 	if len(r.ImageURLs) > 0 {

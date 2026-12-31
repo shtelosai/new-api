@@ -73,7 +73,7 @@ func TestImageJobPriceChangeDoesNotBreakReservedJobs(t *testing.T) {
 	assert.Equal(t, 150000, job.ChargedQuota)
 }
 
-func TestImageJobChannelQualityCapsChatRequests(t *testing.T) {
+func TestImageJobChatQualityIsCapped(t *testing.T) {
 	for _, tc := range []struct{ quality, upTo2k, at4k string }{
 		{"", "medium", "medium"},
 		{"low", "low", "low"},
@@ -82,16 +82,13 @@ func TestImageJobChannelQualityCapsChatRequests(t *testing.T) {
 		{"xhigh", "medium", "high"},
 		{"max", "medium", "high"},
 	} {
-		assert.Equal(t, tc.upTo2k, ImageJobRequest{Resolution: "1k", Quality: tc.quality}.ChannelQuality("2.6"), "1k %s", tc.quality)
-		assert.Equal(t, tc.upTo2k, ImageJobRequest{Resolution: "2k", Quality: tc.quality}.ChannelQuality("2.6"), "2k %s", tc.quality)
-		assert.Equal(t, tc.at4k, ImageJobRequest{Resolution: "4k", Quality: tc.quality}.ChannelQuality("2.6"), "4k %s", tc.quality)
+		assert.Equal(t, tc.upTo2k, ImageJobRequest{Resolution: "1k", Quality: tc.quality}.ChatQuality("2.6"), "1k %s", tc.quality)
+		assert.Equal(t, tc.upTo2k, ImageJobRequest{Resolution: "2k", Quality: tc.quality}.ChatQuality("2.6"), "2k %s", tc.quality)
+		assert.Equal(t, tc.at4k, ImageJobRequest{Resolution: "4k", Quality: tc.quality}.ChatQuality("2.6"), "4k %s", tc.quality)
 	}
 	// 2.5 的 Kie 和 sub2api 不接受画质参数，没填时保持不传；填了的同样封顶。
-	assert.Empty(t, ImageJobRequest{Resolution: "2k"}.ChannelQuality("2.5"))
-	assert.Equal(t, "medium", ImageJobRequest{Resolution: "2k", Quality: "max"}.ChannelQuality("2.5"))
-	// 画布按自己的模型和价格走，不受对话的画质上限影响。
-	assert.Equal(t, "max", ImageJobRequest{Resolution: "2k", Quality: "max", Model: "gpt-image-2.6-sunburst"}.ChannelQuality("2.6"))
-	assert.Empty(t, ImageJobRequest{Resolution: "2k", Model: "gpt-image-2.6-sunburst"}.ChannelQuality("2.6"))
+	assert.Empty(t, ImageJobRequest{Resolution: "2k"}.ChatQuality("2.5"))
+	assert.Equal(t, "medium", ImageJobRequest{Resolution: "2k", Quality: "max"}.ChatQuality("2.5"))
 }
 
 func TestImageJobReserveReplayConflictAndExactTokenOwnership(t *testing.T) {

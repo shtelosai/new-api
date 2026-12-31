@@ -233,6 +233,9 @@ func openAIImagesEditForm(r *AsyncRequest, size string) ([]byte, string, *AsyncE
 	var buffer bytes.Buffer
 	form := multipart.NewWriter(&buffer)
 	fields := map[string]string{"model": r.Model, "prompt": r.Prompt, "size": size, "n": "1"}
+	if r.Quality != "" {
+		fields["quality"] = r.Quality
+	}
 	for key, value := range fields {
 		if form.WriteField(key, value) != nil {
 			return nil, "", asyncError(400, "invalid_image_input", "参考图无效", false)

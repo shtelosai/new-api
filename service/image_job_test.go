@@ -477,6 +477,7 @@ func TestCanvasImageJobDownloadsResultAndChargesModelPrice(t *testing.T) {
 			require.NoError(t, common.DecodeJson(r.Body, &b))
 			jobID = b["job_id"].(string)
 			assert.Equal(t, "gemini-3.1-flash-image", b["model"])
+			assert.Equal(t, "max", b["quality"], "画布画质不受对话上限影响")
 			imageJobJSON(w, 202, map[string]any{"id": jobID, "status": "queued"})
 			return
 		}
@@ -489,10 +490,10 @@ func TestCanvasImageJobDownloadsResultAndChargesModelPrice(t *testing.T) {
 	})
 	name := "twork-canvas-gemini-3.1-flash-image"
 	ch := model.Channel{Id: 20, Status: common.ChannelStatusEnabled, Key: "private-adapter-key", BaseURL: common.GetPointer(server.URL + "/supergpt"), Group: "default", Models: name, Priority: common.GetPointer(int64(100)),
-		Setting: common.GetPointer(`{"twork_runtime":"image_model","twork_image_model":{"display_name":"Gemini 3.1 Flash Image","prices_cents":{"1k":10,"2k":20,"4k":40},"sizes":["1:1","16:9","9:16"],"edit":true,"mask":false,"max_references":4,"sort_order":1}}`)}
+		Setting: common.GetPointer(`{"twork_runtime":"image_model","twork_image_version":"","twork_image_model":{"display_name":"Gemini 3.1 Flash Image","prices_cents":{"1k":10,"2k":20,"4k":40},"sizes":["1:1","16:9","9:16"],"edit":true,"mask":false,"max_references":4,"sort_order":1}}`)}
 	require.NoError(t, model.DB.Create(&ch).Error)
 	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: name, ChannelId: ch.Id, Enabled: true}).Error)
-	job, _, err := s.Create(context.Background(), token.Id, model.ImageJobRequest{ClientRequestID: "canvas", ClientSessionID: "session", Prompt: "杯子", Model: "gemini-3.1-flash-image", Size: "16:9", Resolution: "1k"})
+	job, _, err := s.Create(context.Background(), token.Id, model.ImageJobRequest{ClientRequestID: "canvas", ClientSessionID: "session", Prompt: "杯子", Model: "gemini-3.1-flash-image", Size: "16:9", Resolution: "1k", Quality: "max"})
 	require.NoError(t, err)
 	for i := 0; i < 3; i++ {
 		require.NoError(t, s.RunOnce(context.Background()))
