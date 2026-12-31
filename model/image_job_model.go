@@ -64,13 +64,9 @@ func (j ImageJob) CanvasView() ImageCanvasJobView {
 	return ImageCanvasJobView{ID: j.ID, Status: j.Status, ClientRequestID: j.ClientRequestID, Model: j.ImageModel, Resolution: j.Resolution, Size: j.Size, PriceCents: j.PriceCents, CreatedAt: j.CreatedAt, UpdatedAt: j.UpdatedAt, ExpiresAt: j.ExpiresAt, CanDownload: j.Status == "succeeded" && j.ExpiresAt > time.Now().Unix(), ActualSize: j.ActualSize, OutputFormat: j.OutputFormat, Bytes: j.Bytes, ErrorCode: j.ErrorCode}
 }
 
-// expectedQuota 让旧任务继续走固定分档，画布任务以创建时锁定的价格为准。
+// expectedQuota 以创建时锁定的价格为准，改价不影响已经预扣的任务。
 func (j ImageJob) expectedQuota() int {
-	if j.ImageModel != "" {
-		return j.PriceCents * imageQuotaPerCent
-	}
-	_, quota := (ImageJobRequest{Resolution: j.Resolution}).Price()
-	return quota
+	return j.PriceCents * imageQuotaPerCent
 }
 
 func (j ImageJob) logModelName() string {

@@ -122,7 +122,7 @@ func TestImageJobStuckTaskDoesNotHoldBackOtherTasksOrLogProjection(t *testing.T)
 	current, err := model.GetImageJob(context.Background(), token.Id, stuck)
 	require.NoError(t, err)
 	assert.Equal(t, "submitting", current.Status)
-	assert.Equal(t, 150000, current.ReservedQuota)
+	assert.Equal(t, 200000, current.ReservedQuota)
 }
 
 func TestImageJobWorkersRunInParallelAndChargeEachTaskOnce(t *testing.T) {
@@ -147,6 +147,7 @@ func TestImageJobWorkersRunInParallelAndChargeEachTaskOnce(t *testing.T) {
 	s, token, _ := imageJobServiceFixture(t, adapter.ServeHTTP)
 	// 轮询周期远大于测试时长：积压任务必须连续领完，不能一周期一个。
 	s.PollInterval = time.Hour
+	require.NoError(t, model.DB.Model(token).Update("remain_quota", 1300000).Error)
 	ids := createImageJobs(t, s, token.Id, "parallel", 6)
 	stop := startImageJobRun(t, s)
 	require.Eventually(t, func() bool { return countImageJobs("succeeded") == 6 }, 10*time.Second, 20*time.Millisecond)
@@ -158,11 +159,11 @@ func TestImageJobWorkersRunInParallelAndChargeEachTaskOnce(t *testing.T) {
 	}
 	require.NoError(t, model.DB.First(token, token.Id).Error)
 	assert.Equal(t, 100000, token.RemainQuota)
-	assert.Equal(t, 900000, token.UsedQuota)
+	assert.Equal(t, 1200000, token.UsedQuota)
 	var user model.User
 	require.NoError(t, model.DB.First(&user, token.UserId).Error)
-	assert.Equal(t, 4100000, user.Quota)
-	assert.Equal(t, 900000, user.UsedQuota)
+	assert.Equal(t, 3800000, user.Quota)
+	assert.Equal(t, 1200000, user.UsedQuota)
 	assert.Equal(t, 6, user.RequestCount)
 	assert.Equal(t, int64(6), countImageJobLogs())
 }
@@ -235,12 +236,12 @@ func TestImageJobAutoRefundsOnlyOldUnknownTasksTheAdapterConfirms(t *testing.T) 
 	}{
 		{name: "满三天仍未知", age: 73 * time.Hour, jobStatus: "unknown", httpStatus: 200, reply: unknown, finalStatus: "failed", finalErrCode: "image_unknown_expired"},
 		{name: "满三天查无此任务不再重新提交", age: 73 * time.Hour, jobStatus: "unknown", httpStatus: 404, reply: map[string]any{"error": map[string]any{"code": "image_task_not_found"}}, finalStatus: "failed", finalErrCode: "image_unknown_expired"},
-		{name: "未满三天", age: 71 * time.Hour, jobStatus: "unknown", httpStatus: 200, reply: unknown, finalStatus: "unknown", finalReserved: 150000},
-		{name: "适配服务不可用", age: 73 * time.Hour, jobStatus: "unknown", httpStatus: 503, reply: map[string]any{"error": map[string]any{"code": "image_task_store_unavailable"}}, finalStatus: "unknown", finalReserved: 150000},
-		{name: "路由配错的 404", age: 73 * time.Hour, jobStatus: "unknown", providerID: "up", httpStatus: 404, reply: map[string]any{"error": map[string]any{"code": "not_found"}}, finalStatus: "unknown", finalReserved: 150000},
-		{name: "网关还没记为未知", age: 73 * time.Hour, jobStatus: "running", providerID: "up", httpStatus: 200, reply: unknown, finalStatus: "unknown", finalReserved: 150000},
-		{name: "自动退款关闭", age: 73 * time.Hour, jobStatus: "unknown", httpStatus: 200, reply: unknown, switchOff: true, finalStatus: "unknown", finalReserved: 150000},
-		{name: "迟到的成功照常交付扣费", age: 73 * time.Hour, jobStatus: "unknown", providerID: "up", httpStatus: 200, reply: map[string]any{"status": "succeeded", "provider_task_id": "up", "image_count": 1}, finalStatus: "succeeded", finalCharged: 150000},
+		{name: "未满三天", age: 71 * time.Hour, jobStatus: "unknown", httpStatus: 200, reply: unknown, finalStatus: "unknown", finalReserved: 200000},
+		{name: "适配服务不可用", age: 73 * time.Hour, jobStatus: "unknown", httpStatus: 503, reply: map[string]any{"error": map[string]any{"code": "image_task_store_unavailable"}}, finalStatus: "unknown", finalReserved: 200000},
+		{name: "路由配错的 404", age: 73 * time.Hour, jobStatus: "unknown", providerID: "up", httpStatus: 404, reply: map[string]any{"error": map[string]any{"code": "not_found"}}, finalStatus: "unknown", finalReserved: 200000},
+		{name: "网关还没记为未知", age: 73 * time.Hour, jobStatus: "running", providerID: "up", httpStatus: 200, reply: unknown, finalStatus: "unknown", finalReserved: 200000},
+		{name: "自动退款关闭", age: 73 * time.Hour, jobStatus: "unknown", httpStatus: 200, reply: unknown, switchOff: true, finalStatus: "unknown", finalReserved: 200000},
+		{name: "迟到的成功照常交付扣费", age: 73 * time.Hour, jobStatus: "unknown", providerID: "up", httpStatus: 200, reply: map[string]any{"status": "succeeded", "provider_task_id": "up", "image_count": 1}, finalStatus: "succeeded", finalCharged: 200000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var posts atomic.Int32

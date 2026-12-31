@@ -53,9 +53,9 @@ func TestLegacyImageJobPriceAndChannelsIgnoreCanvasModels(t *testing.T) {
 	require.NoError(t, r.Normalize())
 	job, _, err := CreateImageJob(context.Background(), a.Id, r)
 	require.NoError(t, err)
-	assert.Equal(t, 150000, job.ReservedQuota)
+	assert.Equal(t, 200000, job.ReservedQuota)
 	assert.Empty(t, job.ImageModel)
-	assert.Equal(t, 150000, job.expectedQuota())
+	assert.Equal(t, 200000, job.expectedQuota())
 }
 
 func TestCanvasImageJobOnlyUsesImageModelChannels(t *testing.T) {

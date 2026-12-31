@@ -90,6 +90,7 @@ func TestSunburstFallbackAcrossFourRoutesRetainsOneTaskAndCharge(t *testing.T) {
 		id = body["job_id"].(string)
 		paths = append(paths, r.URL.Path)
 		models = append(models, body["model"].(string))
+		assert.NotContains(t, body, "quality", "2.5 渠道没填画质就不传")
 		if len(paths) < 4 {
 			imageJobJSON(w, 202, map[string]any{"id": id, "status": "failed", "retryable": true, "error_code": "kie_submit_rejected"})
 			return
@@ -117,7 +118,7 @@ func TestSunburstFallbackAcrossFourRoutesRetainsOneTaskAndCharge(t *testing.T) {
 	current, err := model.GetImageJob(context.Background(), token.Id, job.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "succeeded", current.Status)
-	assert.Equal(t, 150000, current.ChargedQuota)
+	assert.Equal(t, 200000, current.ChargedQuota)
 	var count int64
 	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("request_id = ?", "imagejob_"+job.ID).Count(&count).Error)
 	assert.Equal(t, int64(1), count)
@@ -164,7 +165,7 @@ func TestImageJobWorkerRestartRetrievesSameTaskAndChargesExactlyOnce(t *testing.
 	current, err = model.GetImageJob(context.Background(), token.Id, job.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "succeeded", current.Status)
-	assert.Equal(t, 150000, current.ChargedQuota)
+	assert.Equal(t, 200000, current.ChargedQuota)
 	assert.Equal(t, int32(1), posts.Load())
 	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", token.Id).Update("remain_quota", 0).Error)
 	replay, created, err := resumed.Create(context.Background(), token.Id, request)
@@ -226,7 +227,7 @@ func TestImageJobFallbackRequiresExplicitNotAccepted(t *testing.T) {
 				assert.Equal(t, "running", current.Status)
 			} else if tc.name == "受理未知" {
 				assert.Equal(t, "unknown", current.Status)
-				assert.Equal(t, 150000, current.ReservedQuota)
+				assert.Equal(t, 200000, current.ReservedQuota)
 			} else {
 				assert.Equal(t, "failed", current.Status)
 				assert.Zero(t, current.ReservedQuota)
@@ -280,7 +281,7 @@ func TestImageJobLogProjectionRetriesAcrossDatabasesWithoutDoubleLog(t *testing.
 	var logs []model.Log
 	require.NoError(t, logDB.Find(&logs).Error)
 	require.Len(t, logs, 1)
-	assert.Equal(t, 150000, logs[0].Quota)
+	assert.Equal(t, 200000, logs[0].Quota)
 }
 
 func TestImageJobKieRejectsDownscaledOrWrongRatioWithoutAssumingExactPixels(t *testing.T) {
@@ -313,7 +314,7 @@ func TestImageJobSettlingWaitsForDurableResultAndExpirationNeverRegenerates(t *t
 	current, err := model.GetImageJob(context.Background(), token.Id, job.ID)
 	require.NoError(t, err)
 	assert.Zero(t, current.ChargedQuota)
-	assert.Equal(t, 150000, current.ReservedQuota)
+	assert.Equal(t, 200000, current.ReservedQuota)
 	require.NoError(t, s.writeImmutable("results", job.ID, picture))
 	require.NoError(t, s.RunOnce(context.Background()))
 	current, err = model.GetImageJob(context.Background(), token.Id, job.ID)
@@ -353,10 +354,10 @@ func TestImageJobFreshUnknownWithExpiredResultKeepsReservation(t *testing.T) {
 	current, err := model.GetImageJob(context.Background(), token.Id, job.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "unknown", current.Status)
-	assert.Equal(t, 150000, current.ReservedQuota)
+	assert.Equal(t, 200000, current.ReservedQuota)
 	assert.Zero(t, current.ChargedQuota)
 	require.NoError(t, model.DB.First(token, token.Id).Error)
-	assert.Equal(t, 850000, token.RemainQuota)
+	assert.Equal(t, 800000, token.RemainQuota)
 	assert.Equal(t, int32(1), posts.Load())
 }
 
@@ -457,7 +458,7 @@ func TestImageJobSub2APIFailoverToKieChargesOnce(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, 203, current.ChannelID)
 			assert.Equal(t, "succeeded", current.Status)
-			assert.Equal(t, 150000, current.ChargedQuota)
+			assert.Equal(t, 200000, current.ChargedQuota)
 			assert.Equal(t, []string{"/apimart/v1/image-tasks", "/sub2api/v1/image-tasks", "/kie/v1/image-tasks"}, paths)
 			var count int64
 			require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("request_id = ?", "imagejob_"+job.ID).Count(&count).Error)
@@ -515,7 +516,7 @@ func TestChatImageJobUsesGPTImage26AndFallsBackFromAPIMartToSupergpt(t *testing.
 			var b map[string]any
 			require.NoError(t, common.DecodeJson(r.Body, &b))
 			jobID = b["job_id"].(string)
-			models = append(models, strings.Split(r.URL.Path, "/")[1]+":"+b["model"].(string))
+			models = append(models, strings.Split(r.URL.Path, "/")[1]+":"+b["model"].(string)+":"+fmt.Sprint(b["quality"]))
 			if strings.HasPrefix(r.URL.Path, "/apimart26/") {
 				imageJobJSON(w, 503, map[string]any{"error": map[string]any{"code": "apimart_submit_rejected", "retryable": true}})
 				return
@@ -543,7 +544,7 @@ func TestChatImageJobUsesGPTImage26AndFallsBackFromAPIMartToSupergpt(t *testing.
 		require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: name, ChannelId: ch.Id, Enabled: true}).Error)
 		require.NoError(t, model.DB.Create(&model.TokenModelChannel{TokenId: token.Id, ModelId: name, ChannelId: ch.Id}).Error)
 	}
-	job, _, err := s.Create(context.Background(), token.Id, model.ImageJobRequest{ClientRequestID: "chat-26", ClientSessionID: "session", Prompt: "杯子", Size: "16:9", Resolution: "1k"})
+	job, _, err := s.Create(context.Background(), token.Id, model.ImageJobRequest{ClientRequestID: "chat-26", ClientSessionID: "session", Prompt: "杯子", Size: "16:9", Resolution: "1k", Quality: "high"})
 	require.NoError(t, err)
 	for i := 0; i < 4; i++ {
 		require.NoError(t, s.RunOnce(context.Background()))
@@ -551,9 +552,9 @@ func TestChatImageJobUsesGPTImage26AndFallsBackFromAPIMartToSupergpt(t *testing.
 	current, err := model.GetImageJob(context.Background(), token.Id, job.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "succeeded", current.Status)
-	assert.Equal(t, 150000, current.ChargedQuota, "对话生图价格不变")
+	assert.Equal(t, 200000, current.ChargedQuota)
 	assert.Equal(t, "supergpt", current.ImageProvider)
-	assert.Equal(t, []string{"apimart26:gpt-image-2.6-sunburst", "supergpt:gpt-image-2.6-sunburst"}, models)
+	assert.Equal(t, []string{"apimart26:gpt-image-2.6-sunburst:medium", "supergpt:gpt-image-2.6-sunburst:medium"}, models)
 }
 
 func TestSupergptResultChecksRatioAndRejectsDownscale(t *testing.T) {

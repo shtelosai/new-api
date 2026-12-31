@@ -78,12 +78,12 @@ func TestImageJobAccountingPreservesOldPreconsumeAndFinalDeltaAcrossReserve(t *t
 	require.NoError(t, SettleImageJob(ctx, job.ID, true, ""))
 	require.NoError(t, SettleImageJob(ctx, job.ID, true, ""))
 	require.NoError(t, DB.First(a, a.Id).Error)
-	assert.Equal(t, 770000, a.RemainQuota)
-	assert.Equal(t, 230000, a.UsedQuota)
+	assert.Equal(t, 720000, a.RemainQuota)
+	assert.Equal(t, 280000, a.UsedQuota)
 	var user User
 	require.NoError(t, DB.First(&user, a.UserId).Error)
-	assert.Equal(t, 2770000, user.Quota)
-	assert.Equal(t, 230000, user.UsedQuota)
+	assert.Equal(t, 2720000, user.Quota)
+	assert.Equal(t, 280000, user.UsedQuota)
 	assert.Equal(t, 2, user.RequestCount)
 	// 同付款用户的其他 token 仍走原 token batch，付款钱包已经转为同步 DB。
 	require.NoError(t, DecreaseTokenQuota(b.Id, b.Key, 1000))
@@ -92,12 +92,12 @@ func TestImageJobAccountingPreservesOldPreconsumeAndFinalDeltaAcrossReserve(t *t
 	assert.Equal(t, 1000000, b.RemainQuota)
 	quota, err := GetUserQuota(b.UserId, false)
 	require.NoError(t, err)
-	assert.Equal(t, 2769000, quota)
+	assert.Equal(t, 2719000, quota)
 	batchUpdate()
 	require.NoError(t, DB.First(b, b.Id).Error)
 	assert.Equal(t, 999000, b.RemainQuota)
 	require.NoError(t, DB.First(a, a.Id).Error)
-	assert.Equal(t, 770000, a.RemainQuota)
+	assert.Equal(t, 720000, a.RemainQuota)
 }
 
 func TestImageJobAccountingRollbackFreezesPendingAndRetryAppliesExactlyOnce(t *testing.T) {
@@ -430,11 +430,11 @@ func TestImageJobAccountingPreparePrecedesExternalQuotaSynchronization(t *testin
 	require.NoError(t, err)
 	require.True(t, created)
 	require.NoError(t, DB.First(a, a.Id).Error)
-	assert.Equal(t, 750000, a.RemainQuota)
+	assert.Equal(t, 700000, a.RemainQuota)
 	assert.Equal(t, 100000, a.UsedQuota)
 	batchUpdate()
 	require.NoError(t, DB.First(a, a.Id).Error)
-	assert.Equal(t, 750000, a.RemainQuota)
+	assert.Equal(t, 700000, a.RemainQuota)
 }
 
 func TestImageJobAccountingSettledPrepareDoesNotQueueBehindInflightQuotaWrite(t *testing.T) {
@@ -537,14 +537,14 @@ func TestImageJobAccountingRedisLateFillCannotRestoreReservedQuota(t *testing.T)
 	readers := make(chan error, 2)
 	go func() {
 		token, e := GetTokenByKey(a.Key, false)
-		if e == nil && token.RemainQuota != 850000 {
+		if e == nil && token.RemainQuota != 800000 {
 			e = errors.New("缓存回填恢复了已预扣令牌额度")
 		}
 		readers <- e
 	}()
 	go func() {
 		user, e := GetUserCache(a.UserId)
-		if e == nil && user.Quota != 2850000 {
+		if e == nil && user.Quota != 2800000 {
 			e = errors.New("缓存回填恢复了已预扣用户额度")
 		}
 		readers <- e
@@ -557,15 +557,15 @@ func TestImageJobAccountingRedisLateFillCannotRestoreReservedQuota(t *testing.T)
 	token, err := GetTokenByKey(a.Key, false)
 	require.NoError(t, err)
 	assert.Equal(t, a.Id, token.Id)
-	assert.Equal(t, 850000, token.RemainQuota)
+	assert.Equal(t, 800000, token.RemainQuota)
 	require.NoError(t, cacheDeleteToken(a.Key))
 	require.NoError(t, invalidateUserCache(a.UserId))
 	token, err = GetTokenByKey(a.Key, false)
 	require.NoError(t, err)
-	assert.Equal(t, 850000, token.RemainQuota)
+	assert.Equal(t, 800000, token.RemainQuota)
 	user, err := GetUserCache(a.UserId)
 	require.NoError(t, err)
-	assert.Equal(t, 2850000, user.Quota)
+	assert.Equal(t, 2800000, user.Quota)
 	// 非参与 token 保留原 Redis 路径，不扩大为全系统缓存禁用。
 	oldOther := *b
 	oldOther.RemainQuota = 12345

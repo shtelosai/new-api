@@ -234,7 +234,7 @@ func (s *ImageJobService) Result(ctx context.Context, tokenID int, id string) ([
 }
 
 func ImageJobCapabilities(ctx context.Context, tokenID int) map[string]any {
-	capabilities := map[string]any{"async": false, "protocol_version": 1, "prices_cents": map[string]int{"1k": 30, "2k": 40, "4k": 80}, "resolutions": []string{}, "sizes": []string{}, "supports": map[string]bool{"edit": false, "mask": false, "transparent": false}, "max_reference_images": 16}
+	capabilities := map[string]any{"async": false, "protocol_version": 1, "prices_cents": model.ImageJobLegacyPrices, "resolutions": []string{}, "sizes": []string{}, "supports": map[string]bool{"edit": false, "mask": false, "transparent": false}, "max_reference_images": 16}
 	if !ImageJobCreationEnabled() || GetImageJobService() == nil || !model.ImageJobAccountingSupported() {
 		return capabilities
 	}

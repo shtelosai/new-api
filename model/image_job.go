@@ -143,14 +143,39 @@ func (r ImageJobRequest) ModelName() string { return "twork-image-" + r.Family()
 func (r ImageJobRequest) Price() (int, int) {
 	switch r.Resolution {
 	case "1k":
-		return 30, 150000
-	case "2k":
 		return 40, 200000
+	case "2k":
+		return 60, 300000
 	case "4k":
 		return 80, 400000
 	default:
 		return 0, 0
 	}
+}
+
+// ImageJobLegacyPrices 是对外回执和能力接口里的价格核对位，不是实际售价（售价见 Price）。
+// 已发布的客户端和 tbackend 要求它等于这组数，不相等就拒收图片，所以改售价时不能动它。
+var ImageJobLegacyPrices = map[string]int{"1k": 30, "2k": 40, "4k": 80}
+
+// ChannelQuality 是提交给渠道的画质：对话生图按固定价收费，1k、2k 最高 medium，4k 最高 high，避免高画质亏本。
+// 没填时 2.6 按 medium（上游默认 auto，成本不固定）；2.5 的 Kie 和 sub2api 不接受该参数，保持不传。
+func (r ImageJobRequest) ChannelQuality(version string) string {
+	if r.Model != "" {
+		return r.Quality
+	}
+	switch r.Quality {
+	case "":
+		if version == "2.6" {
+			return "medium"
+		}
+		return ""
+	case "high", "xhigh", "max":
+		if r.Resolution == "4k" {
+			return "high"
+		}
+		return "medium"
+	}
+	return r.Quality
 }
 func (r ImageJobRequest) Hash() (string, error) {
 	b, err := common.Marshal(r)
@@ -237,7 +262,7 @@ func (j ImageJob) View() ImageJobView {
 	if j.Resolution == "1k" {
 		legacyFamily = "flare"
 	}
-	return ImageJobView{ID: j.ID, Status: j.Status, ClientRequestID: j.ClientRequestID, ClientSessionID: j.ClientSessionID, ModelFamily: legacyFamily, UpstreamModelFamily: j.ModelFamily, Resolution: j.Resolution, Size: j.Size, PriceCents: j.PriceCents, CreatedAt: j.CreatedAt, UpdatedAt: j.UpdatedAt, ExpiresAt: j.ExpiresAt, CanDownload: j.Status == "succeeded" && j.ExpiresAt > time.Now().Unix(), ActualSize: j.ActualSize, OutputFormat: j.OutputFormat, Bytes: j.Bytes, ErrorCode: j.ErrorCode}
+	return ImageJobView{ID: j.ID, Status: j.Status, ClientRequestID: j.ClientRequestID, ClientSessionID: j.ClientSessionID, ModelFamily: legacyFamily, UpstreamModelFamily: j.ModelFamily, Resolution: j.Resolution, Size: j.Size, PriceCents: ImageJobLegacyPrices[j.Resolution], CreatedAt: j.CreatedAt, UpdatedAt: j.UpdatedAt, ExpiresAt: j.ExpiresAt, CanDownload: j.Status == "succeeded" && j.ExpiresAt > time.Now().Unix(), ActualSize: j.ActualSize, OutputFormat: j.OutputFormat, Bytes: j.Bytes, ErrorCode: j.ErrorCode}
 }
 func (j ImageJob) Terminal() bool {
 	return stringsIn([]string{"succeeded", "failed", "canceled", "expired"}, j.Status)
@@ -334,8 +359,8 @@ func imageJobChannels(db *gorm.DB, tokenID int, r ImageJobRequest) ([]*Channel, 
 		if provider == "sub2api" && (r.Resolution != "1k" || len(r.ImageURLs) != 0 || r.MaskURL != "" || r.Quality != "" || r.OutputCompression != nil || !stringsIn([]string{"", "png"}, r.OutputFormat) || r.Background == "transparent" || !common.Sub2APIImageRatio(r.Size)) {
 			continue
 		}
-		// supergpt 走同步 Images 接口：不支持透明背景、压缩和非 PNG 输出，最高质量档也未开放。
-		if provider == "supergpt" && (r.Background == "transparent" || r.OutputCompression != nil || !stringsIn([]string{"", "png"}, r.OutputFormat) || !stringsIn([]string{"", "low", "medium", "high"}, r.Quality)) {
+		// supergpt 走同步 Images 接口：不支持透明背景、压缩和非 PNG 输出；画质由 ChannelQuality 封顶，不会超过它支持的 high。
+		if provider == "supergpt" && (r.Background == "transparent" || r.OutputCompression != nil || !stringsIn([]string{"", "png"}, r.OutputFormat)) {
 			continue
 		}
 		if version == "nano-banana-3" {
@@ -355,19 +380,8 @@ func imageJobChannels(db *gorm.DB, tokenID int, r ImageJobRequest) ([]*Channel, 
 		}
 		valid = append(valid, ch)
 	}
-	// 先按版本名次（Nano Banana 3 → 2.6 → 2.5），再按家族（Sunburst 优先）、渠道优先级与 ID 排序。
-	versionRank := map[string]int{"nano-banana-3": 3, "2.6": 2, "2.5": 1}
+	// 先后只看渠道优先级，版本和家族不参与；同优先级按 ID。
 	sort.SliceStable(valid, func(i, j int) bool {
-		versionA, _ := valid[i].ImageJobVersion()
-		versionB, _ := valid[j].ImageJobVersion()
-		if rankA, rankB := versionRank[versionA], versionRank[versionB]; rankA != rankB {
-			return rankA > rankB
-		}
-		_, familyA, _ := valid[i].ImageJobProvider()
-		_, familyB, _ := valid[j].ImageJobProvider()
-		if familyA != familyB {
-			return familyA == "sunburst"
-		}
 		a, b := int64(0), int64(0)
 		if valid[i].Priority != nil {
 			a = *valid[i].Priority

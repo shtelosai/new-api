@@ -34,9 +34,9 @@ func imageJobFixture(t *testing.T) (*Token, *Token) {
 	require.NoError(t, DB.Create(b).Error)
 	for i, family := range []string{"flare", "sunburst"} {
 		modelName := "twork-image-" + family + "-async"
-		c := Channel{Id: 9126 + i, Status: common.ChannelStatusEnabled, Models: modelName, Group: "default", Key: "adapter-key", BaseURL: common.GetPointer("http://127.0.0.1:9999/" + family), Setting: common.GetPointer(`{"twork_runtime":"image_async","twork_image_provider":"kie","twork_image_family":"` + family + `"}`)}
+		c := Channel{Id: 9126 + i, Status: common.ChannelStatusEnabled, Models: modelName, Group: "default", Key: "adapter-key", BaseURL: common.GetPointer("http://127.0.0.1:9999/" + family), Setting: common.GetPointer(`{"twork_runtime":"image_async","twork_image_provider":"kie","twork_image_family":"` + family + `"}`), Priority: common.GetPointer(int64(100 + i*100))}
 		require.NoError(t, DB.Create(&c).Error)
-		require.NoError(t, DB.Create(&Ability{Group: "default", Model: modelName, ChannelId: c.Id, Enabled: true, Priority: common.GetPointer(int64(200))}).Error)
+		require.NoError(t, DB.Create(&Ability{Group: "default", Model: modelName, ChannelId: c.Id, Enabled: true, Priority: c.Priority}).Error)
 		require.NoError(t, DB.Create(&TokenModelChannel{TokenId: a.Id, ModelId: modelName, ChannelId: c.Id}).Error)
 	}
 	return a, b
@@ -51,6 +51,49 @@ func TestImageJobViewKeepsLegacyFamilySlotAndReportsActualSunburst(t *testing.T)
 	assert.Equal(t, "flare", view.UpstreamModelFamily)
 }
 
+// 已发布的客户端和 tbackend 会核对 1k/2k/4k = 30/40/80，不相等就拒收图片；这个槽位不能跟着实际售价变。
+func TestImageJobViewKeepsLegacyPriceSlot(t *testing.T) {
+	for resolution, slot := range map[string]int{"1k": 30, "2k": 40, "4k": 80} {
+		charged, _ := (ImageJobRequest{Resolution: resolution}).Price()
+		assert.Equal(t, slot, (ImageJob{Resolution: resolution, PriceCents: charged}).View().PriceCents, resolution)
+	}
+}
+
+// 改价前已经预扣的任务，结算按当时锁定的价格走。
+func TestImageJobPriceChangeDoesNotBreakReservedJobs(t *testing.T) {
+	a, _ := imageJobFixture(t)
+	r := ImageJobRequest{ClientRequestID: "old-price", ClientSessionID: "s", Prompt: "杯子"}
+	require.NoError(t, r.Normalize())
+	job, _, err := CreateImageJob(context.Background(), a.Id, r)
+	require.NoError(t, err)
+	require.NoError(t, DB.Model(&ImageJob{}).Where("id = ?", job.ID).Updates(map[string]any{"price_cents": 30, "reserved_quota": 150000}).Error)
+	settleableImageJob(t, job.ID)
+	require.NoError(t, SettleImageJob(context.Background(), job.ID, true, ""))
+	require.NoError(t, DB.First(job, "id = ?", job.ID).Error)
+	assert.Equal(t, 150000, job.ChargedQuota)
+}
+
+func TestImageJobChannelQualityCapsChatRequests(t *testing.T) {
+	for _, tc := range []struct{ quality, upTo2k, at4k string }{
+		{"", "medium", "medium"},
+		{"low", "low", "low"},
+		{"medium", "medium", "medium"},
+		{"high", "medium", "high"},
+		{"xhigh", "medium", "high"},
+		{"max", "medium", "high"},
+	} {
+		assert.Equal(t, tc.upTo2k, ImageJobRequest{Resolution: "1k", Quality: tc.quality}.ChannelQuality("2.6"), "1k %s", tc.quality)
+		assert.Equal(t, tc.upTo2k, ImageJobRequest{Resolution: "2k", Quality: tc.quality}.ChannelQuality("2.6"), "2k %s", tc.quality)
+		assert.Equal(t, tc.at4k, ImageJobRequest{Resolution: "4k", Quality: tc.quality}.ChannelQuality("2.6"), "4k %s", tc.quality)
+	}
+	// 2.5 的 Kie 和 sub2api 不接受画质参数，没填时保持不传；填了的同样封顶。
+	assert.Empty(t, ImageJobRequest{Resolution: "2k"}.ChannelQuality("2.5"))
+	assert.Equal(t, "medium", ImageJobRequest{Resolution: "2k", Quality: "max"}.ChannelQuality("2.5"))
+	// 画布按自己的模型和价格走，不受对话的画质上限影响。
+	assert.Equal(t, "max", ImageJobRequest{Resolution: "2k", Quality: "max", Model: "gpt-image-2.6-sunburst"}.ChannelQuality("2.6"))
+	assert.Empty(t, ImageJobRequest{Resolution: "2k", Model: "gpt-image-2.6-sunburst"}.ChannelQuality("2.6"))
+}
+
 func TestImageJobReserveReplayConflictAndExactTokenOwnership(t *testing.T) {
 	a, b := imageJobFixture(t)
 	r := ImageJobRequest{ClientRequestID: "request-1", ClientSessionID: "session-1", Prompt: "一只蓝色杯子"}
@@ -58,10 +101,10 @@ func TestImageJobReserveReplayConflictAndExactTokenOwnership(t *testing.T) {
 	j, created, err := CreateImageJob(context.Background(), a.Id, r)
 	require.NoError(t, err)
 	require.True(t, created)
-	assert.Equal(t, 150000, j.ReservedQuota)
-	assert.Equal(t, 30, j.PriceCents)
+	assert.Equal(t, 200000, j.ReservedQuota)
+	assert.Equal(t, 40, j.PriceCents)
 	require.NoError(t, DB.First(a, a.Id).Error)
-	assert.Equal(t, 850000, a.RemainQuota)
+	assert.Equal(t, 800000, a.RemainQuota)
 	assert.Zero(t, a.UsedQuota)
 	require.NoError(t, DB.Model(&Token{}).Where("id = ?", a.Id).Update("remain_quota", 0).Error)
 	replay, created, err := CreateImageJob(context.Background(), a.Id, r)
@@ -81,7 +124,7 @@ func TestImageJobSettlementIsAtomicIdempotentAndPricedByResolution(t *testing.T)
 	for _, tc := range []struct {
 		resolution   string
 		quota, cents int
-	}{{"1k", 150000, 30}, {"2k", 200000, 40}, {"4k", 400000, 80}} {
+	}{{"1k", 200000, 40}, {"2k", 300000, 60}, {"4k", 400000, 80}} {
 		t.Run(tc.resolution, func(t *testing.T) {
 			a, _ := imageJobFixture(t)
 			r := ImageJobRequest{ClientRequestID: "price", ClientSessionID: "s", Prompt: "杯子", Resolution: tc.resolution}
@@ -242,6 +285,8 @@ func TestImageJobConcurrentSettlementKeepsBalancesExact(t *testing.T) {
 		}
 	}
 	tokens := []*Token{a, b, c}
+	// 每个令牌同时最多预扣 6 笔。
+	require.NoError(t, DB.Model(&Token{}).Where("id IN ?", []int{a.Id, b.Id, c.Id}).Update("remain_quota", 1500000).Error)
 	ctx := context.Background()
 	succeed := map[string]bool{}
 	for _, token := range tokens {
@@ -299,19 +344,19 @@ func TestImageJobConcurrentSettlementKeepsBalancesExact(t *testing.T) {
 	for _, token := range tokens {
 		var current Token
 		require.NoError(t, DB.First(&current, token.Id).Error)
-		assert.Equal(t, 1000000-4*150000, current.RemainQuota)
-		assert.Equal(t, 2*150000, current.UsedQuota)
+		assert.Equal(t, 1500000-4*200000, current.RemainQuota)
+		assert.Equal(t, 2*200000, current.UsedQuota)
 	}
 	for userID, tokenCount := range map[int]int{a.UserId: 2, other.Id: 1} {
 		var user User
 		require.NoError(t, DB.First(&user, userID).Error)
-		assert.Equal(t, 3000000-tokenCount*4*150000, user.Quota)
-		assert.Equal(t, tokenCount*2*150000, user.UsedQuota)
+		assert.Equal(t, 3000000-tokenCount*4*200000, user.Quota)
+		assert.Equal(t, tokenCount*2*200000, user.UsedQuota)
 		assert.Equal(t, tokenCount*2, user.RequestCount)
 	}
 	var channel Channel
 	require.NoError(t, DB.First(&channel, 9126).Error)
-	assert.Equal(t, int64(6*150000), channel.UsedQuota)
+	assert.Equal(t, int64(6*200000), channel.UsedQuota)
 	require.NoError(t, ProjectImageJobLogs(ctx))
 	var logs int64
 	require.NoError(t, LOG_DB.Model(&Log{}).Where("request_id LIKE ?", "imagejob_%").Count(&logs).Error)
@@ -338,7 +383,7 @@ func TestImageJobManualRefundOnlyTakesUnfinishedTasksOlderThanADay(t *testing.T)
 	require.Len(t, items, 1)
 	assert.Equal(t, stuck.ID, items[0].ID)
 	assert.Equal(t, int64(1), total)
-	assert.Equal(t, int64(150000), reserved)
+	assert.Equal(t, int64(200000), reserved)
 	encoded, err := common.Marshal(items)
 	require.NoError(t, err)
 	assert.NotContains(t, string(encoded), "保密的提示词")
@@ -351,7 +396,7 @@ func TestImageJobManualRefundOnlyTakesUnfinishedTasksOlderThanADay(t *testing.T)
 	assert.ErrorIs(t, err, ErrImageJobSettled)
 	refunded, err := RefundStuckImageJob(ctx, stuck.ID, now)
 	require.NoError(t, err)
-	assert.Equal(t, 150000, refunded.ReservedQuota)
+	assert.Equal(t, 200000, refunded.ReservedQuota)
 	_, err = RefundStuckImageJob(ctx, stuck.ID, now)
 	assert.ErrorIs(t, err, ErrImageJobSettled)
 
@@ -360,7 +405,7 @@ func TestImageJobManualRefundOnlyTakesUnfinishedTasksOlderThanADay(t *testing.T)
 	assert.Equal(t, "failed", current.Status)
 	assert.Equal(t, ImageJobErrorManualRefund, current.ErrorCode)
 	require.NoError(t, DB.First(a, a.Id).Error)
-	assert.Equal(t, 1000000-150000, a.RemainQuota, "只剩未满一天任务的预扣")
+	assert.Equal(t, 1000000-200000, a.RemainQuota, "只剩未满一天任务的预扣")
 }
 
 // 人工退款、重复点击与 worker 结算抢同一批任务：每个任务只结算一次。
@@ -369,7 +414,7 @@ func TestImageJobConcurrentRefundsSettleEachTaskOnce(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().Unix()
 	var ids []string
-	for i := range 6 {
+	for i := range 5 {
 		job, _, err := CreateImageJob(ctx, a.Id, ImageJobRequest{ClientRequestID: fmt.Sprintf("race-%d", i), ClientSessionID: "s", Prompt: "杯子"})
 		require.NoError(t, err)
 		require.NoError(t, DB.Model(&ImageJob{}).Where("id = ?", job.ID).Updates(map[string]any{"status": "settling", "channel_id": 9126, "result_hash": "digest", "actual_size": "1024x1024", "output_format": "png", "bytes": 123, "created_at": now - ImageJobReviewAfterSeconds - 60}).Error)
@@ -475,7 +520,7 @@ func TestImageJobLeaseRejectsStaleSettlementAndCapabilityFiltering(t *testing.T)
 	assert.ErrorIs(t, SettleImageJob(context.Background(), job.ID, false, "failure", "stale-worker"), ErrImageJobLease)
 	current, err := GetImageJob(context.Background(), a.Id, job.ID)
 	require.NoError(t, err)
-	assert.Equal(t, 150000, current.ReservedQuota)
+	assert.Equal(t, 200000, current.ReservedQuota)
 	for _, r := range []ImageJobRequest{{Resolution: "1k", Size: "1:1", OutputFormat: "webp"}, {Resolution: "1k", Size: "5:4"}, {Resolution: "1k", Size: "1:1", MaskURL: "https://example.test/mask.png"}, {Resolution: "1k", Size: "1:1", Quality: "high"}} {
 		channels, err := ImageJobChannels(context.Background(), a.Id, r)
 		require.NoError(t, err)
@@ -675,7 +720,7 @@ func TestImageJobConcurrentClaimsNeverShareATask(t *testing.T) {
 	}
 }
 
-func TestImageJobSunburstPreferredAtEveryResolutionWithAuthorizedFlareFallback(t *testing.T) {
+func TestImageJobFallsBackToLowerPriorityAuthorizedChannelAtEveryResolution(t *testing.T) {
 	for _, resolution := range []string{"1k", "2k", "4k"} {
 		t.Run(resolution, func(t *testing.T) {
 			token, _ := imageJobFixture(t)
@@ -741,7 +786,7 @@ func TestImageJobSub2APICandidatesAndFamilyPriority(t *testing.T) {
 	}
 }
 
-func TestImageJobPrefersGPTImage26ThenSunburstThenPriority(t *testing.T) {
+func TestImageJobOrdersAllVersionsAndFamiliesByPriority(t *testing.T) {
 	token, _ := imageJobFixture(t)
 	require.NoError(t, DB.Exec("DELETE FROM channels").Error)
 	require.NoError(t, DB.Exec("DELETE FROM abilities").Error)
@@ -753,7 +798,7 @@ func TestImageJobPrefersGPTImage26ThenSunburstThenPriority(t *testing.T) {
 		version  string
 		priority int64
 	}{
-		{204, "apimart", "sunburst", "", 400}, {274, "sub2api", "sunburst", "", 300}, {203, "kie", "sunburst", "", 200}, {202, "apimart", "flare", "", 300},
+		{204, "apimart", "sunburst", "", 90}, {274, "sub2api", "sunburst", "", 80}, {203, "kie", "sunburst", "", 70}, {202, "apimart", "flare", "", 60},
 		{291, "supergpt", "flare", "2.6", 200}, {290, "apimart", "flare", "2.6", 300}, {289, "supergpt", "sunburst", "2.6", 400}, {288, "apimart", "sunburst", "2.6", 500},
 	} {
 		name := "twork-image-" + c.family + "-async"
@@ -783,6 +828,8 @@ func TestImageJobPrefersGPTImage26ThenSunburstThenPriority(t *testing.T) {
 	// supergpt 不支持透明背景和 webp，直接跳过，不影响其余顺序。
 	assert.Equal(t, []int{288, 290, 204, 203, 202}, ids(ImageJobRequest{Resolution: "1k", Size: "1:1", Background: "transparent"}))
 	assert.NotContains(t, ids(ImageJobRequest{Resolution: "2k", Size: "16:9", OutputFormat: "webp"}), 289)
+	// 画质封顶后不会超过 supergpt 支持的 high，填了 max 也能由它兜底。
+	assert.Contains(t, ids(ImageJobRequest{Resolution: "4k", Size: "16:9", Quality: "max"}), 289)
 	byID := map[int]string{}
 	var channels []Channel
 	require.NoError(t, DB.Find(&channels).Error)
@@ -824,7 +871,7 @@ func TestImageJobKie26FilteringAndOrdering(t *testing.T) {
 		{301, "apimart", "sunburst", "2.6", 500},
 		{302, "kie", "sunburst", "2.6", 400},
 		{303, "supergpt", "sunburst", "2.6", 300},
-		{304, "kie", "sunburst", "", 900},
+		{304, "kie", "sunburst", "", 90},
 	} {
 		name := "twork-image-" + c.family + "-async"
 		setting := `{"twork_runtime":"image_async","twork_image_provider":"` + c.provider + `","twork_image_family":"` + c.family + `"`
@@ -846,7 +893,7 @@ func TestImageJobKie26FilteringAndOrdering(t *testing.T) {
 		return out
 	}
 
-	// 同为 2.6 sunburst 时按优先级 apimart → kie → supergpt，2.5 渠道排在所有 2.6 之后。
+	// 只按优先级：apimart → kie → supergpt → 2.5 kie。
 	assert.Equal(t, []int{301, 302, 303, 304}, ids(ImageJobRequest{Resolution: "1k", Size: "1:1"}))
 
 	// 全特性请求：Kie 2.6 选中，Kie 2.5 与 supergpt 被过滤。
@@ -879,7 +926,7 @@ func TestImageJobNanoBanana3OrderingFilteringAndUpstreamModel(t *testing.T) {
 	}{
 		{501, "kie", "sunburst", "nano-banana-3", 600},
 		{502, "apimart", "sunburst", "nano-banana-3", 550},
-		{503, "apimart", "sunburst", "2.6", 500},
+		{503, "apimart", "sunburst", "2.6", 700},
 		{504, "kie", "sunburst", "2.6", 450},
 		{505, "apimart", "flare", "2.6", 300},
 		{506, "kie", "sunburst", "2.5", 200},
@@ -914,10 +961,10 @@ func TestImageJobNanoBanana3OrderingFilteringAndUpstreamModel(t *testing.T) {
 		return out
 	}
 
-	// 1k/2k/4k 普通请求：nb3 kie → nb3 apimart → 2.6 apimart sun → 2.6 kie sun → 2.6 apimart flare → 2.5 kie sun；
+	// 1k/2k/4k 普通请求：2.6 apimart sun（优先级最高）→ nb3 kie → nb3 apimart → 2.6 kie sun → 2.6 apimart flare → 2.5 kie sun；
 	// nb3 配 supergpt(507) 视为无效渠道被跳过。
 	for _, res := range []string{"1k", "2k", "4k"} {
-		assert.Equal(t, []int{501, 502, 503, 504, 505, 506}, ids(ImageJobRequest{Resolution: res, Size: "1:1"}), res)
+		assert.Equal(t, []int{503, 501, 502, 504, 505, 506}, ids(ImageJobRequest{Resolution: res, Size: "1:1"}), res)
 	}
 
 	// nb3 不支持的选项（mask / webp / size 2:1 / compression / 15 张参考图）跳过两个 nb3 渠道，其余顺序不变。
@@ -943,13 +990,13 @@ func TestImageJobNanoBanana3OrderingFilteringAndUpstreamModel(t *testing.T) {
 		assert.Equal(t, tc.want, got, tc.name)
 	}
 
-	// 带 quality 的请求忽略 quality 仍走 nb3，并排在 2.6 前。
+	// nb3 忽略 quality，不会因为带了 quality 被跳过。
 	for _, quality := range []string{"low", "medium", "high", "xhigh", "max"} {
-		assert.Equal(t, []int{501, 502, 503, 504, 505}, ids(ImageJobRequest{Resolution: "4k", Size: "1:1", Quality: quality}), quality)
+		assert.Equal(t, []int{503, 501, 502, 504, 505}, ids(ImageJobRequest{Resolution: "4k", Size: "1:1", Quality: quality}), quality)
 	}
 
 	// 14 张参考图仍在 nb3 支持范围内。
-	assert.Equal(t, []int{501, 502, 503, 504, 505, 506}, ids(ImageJobRequest{Resolution: "1k", Size: "1:1", ImageURLs: fifteenRefs[:14]}))
+	assert.Equal(t, []int{503, 501, 502, 504, 505, 506}, ids(ImageJobRequest{Resolution: "1k", Size: "1:1", ImageURLs: fifteenRefs[:14]}))
 
 	// ImageJobUpstreamModel 对 nb3 返回 "nano-banana-3"，不拼家族。
 	nb3Ch := Channel{Setting: common.GetPointer(`{"twork_runtime":"image_async","twork_image_provider":"kie","twork_image_family":"sunburst","twork_image_version":"nano-banana-3"}`)}

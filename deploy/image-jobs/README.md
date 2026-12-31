@@ -1,6 +1,6 @@
 # GPT Image 异步任务网关
 
-新路径 `/v1/image-tasks` 独立于所有旧同步 API。保留旧渠道、全局 ModelPrice、旧路由与价格；参与新账务的额度主体通过兼容桥改为直接读写数据库。新功能默认关闭，价格固定为 1K ¥0.30（150000 quota）、2K ¥0.40（200000 quota）、4K ¥0.80（400000 quota），每任务一张图片。
+新路径 `/v1/image-tasks` 独立于所有旧同步 API。保留旧渠道、全局 ModelPrice、旧路由与价格；参与新账务的额度主体通过兼容桥改为直接读写数据库。新功能默认关闭，价格固定为 1K ¥0.40（200000 quota）、2K ¥0.60（300000 quota）、4K ¥0.80（400000 quota）；对外回执和能力接口的 `price_cents` 是旧客户端的核对位，固定 30/40/80，不随售价变，每任务一张图片。
 
 ## 启用前提
 
@@ -38,8 +38,7 @@ setting 示例：
 不得仅添加渠道就绕过正式权限同步。`image_provider` 任务列记录 `sub2api`，现有 varchar(16) 足够。
 该候选仅接 1K、无参考图/蒙版/quality/压缩、空或 png 格式、非透明背景及标准八种比例；
 capabilities 不据此增加编辑、蒙版、透明背景或额外档位。结果完整解码后按请求比例 3% 校验，
-auto 不限制比例。不改现有排序：sunburst 家族优先，再按 priority 降序；因此现有
-APIMart 204(400) → sub2api(300) → Kie 203(200) → flare 家族。
+auto 不限制比例。先后按渠道 priority 降序，不看版本和家族。
 上限错误 `sub2api_hourly_limit`、生成失败 `sub2api_submit_rejected` 和比例不符
 `sub2api_ratio_mismatch` 可回退；订阅生成失败包含网络错误、超时、非 200 和无效图片，
 仅重启遗留的在途调用保持 unknown、不回退。本节是新增路由配置说明，不授权执行下方部署或数据库脚本。
@@ -91,9 +90,10 @@ NEWAPI_TEST_IMAGE_MYSQL_DSN='<测试库 DSN>' go test ./model -run '^TestImageJo
 
 验收必须补生产相同 MySQL/PostgreSQL 的并发事务、真实提供方、旧用户同步回归以及缓存兼容后，才可声明可上线。当前本地 SQLite/httptest 不替代真实计费和生产验收。
 
-## Sunburst 优先路由（2026-10-08）
+## 选路与画质
 
-- 新任务所有档位先选 Sunburst，再选同档 Flare；同家族异步渠道保持 Kie 优先、APIMart 次之，精确授权与参数能力仍先于优先级过滤。
+- 新任务所有档位的先后只看渠道优先级（版本、家族不参与，同优先级按 ID），精确授权与参数能力仍先于优先级过滤。
+- 对话生图的画质由网关封顶：1K、2K 最高 medium，4K 最高 high；没填时 2.6 按 medium，2.5 不传。画布不受影响。
 - 同一提供方的两种模型必须使用独立 adapter route，防止确定性拒绝后跨模型兜底与原 `route + job_id` 幂等记录冲突；旧 route 继续保留给已受理任务。
 - `ImageJob.ModelFamily` 记录实际选择的模型；v1 响应 `model_family` 保留旧档位槽位，`upstream_model_family` 返回实际模型，兼容已经安装的客户端。
 - 旧同步池优先 APIMart Sunburst、其次 Kie Sunburst，再用 Kie/APIMart Flare；价格仍为每张 0.30 元，等待上限保持原值。Kie Sunburst 改图实测可超过该上限，受理后超时不转投其他渠道。

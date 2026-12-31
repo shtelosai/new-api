@@ -46,8 +46,8 @@ func imageJobHTTPFixture(t *testing.T, enabled bool) (*gin.Engine, *model.Token,
 		require.NoError(t, sqlDB.Close())
 	})
 	require.NoError(t, db.Create(&model.User{Id: 1, Username: "images", Status: common.UserStatusEnabled, Group: "default", Quota: 3000000}).Error)
-	a := &model.Token{Id: 2, UserId: 1, Key: "http-image-key-a", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 150000, Group: "default"}
-	b := &model.Token{Id: 3, UserId: 1, Key: "http-image-key-b", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 150000, Group: "default"}
+	a := &model.Token{Id: 2, UserId: 1, Key: "http-image-key-a", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 200000, Group: "default"}
+	b := &model.Token{Id: 3, UserId: 1, Key: "http-image-key-b", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 200000, Group: "default"}
 	require.NoError(t, db.Create(a).Error)
 	require.NoError(t, db.Create(b).Error)
 	ch := model.Channel{Id: 4, Status: common.ChannelStatusEnabled, Key: "private-key", BaseURL: common.GetPointer("http://127.0.0.1:1/kie"), Models: "twork-image-flare-async", Group: "default", Setting: common.GetPointer(`{"twork_runtime":"image_async","twork_image_provider":"kie","twork_image_family":"flare"}`)}
@@ -199,7 +199,7 @@ func TestImageJobAccountingPrepareRemainsAvailableWithCreationPaused(t *testing.
 	assert.Zero(t, jobs)
 	var token model.Token
 	require.NoError(t, model.DB.First(&token, a.Id).Error)
-	assert.Equal(t, 150000, token.RemainQuota)
+	assert.Equal(t, 200000, token.RemainQuota)
 	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", a.Id).Update("status", common.TokenStatusDisabled).Error)
 	w := imageJobHTTP(t, engine, a.Key, "POST", "/v1/image-tasks/accounting/prepare", nil)
 	assert.Equal(t, 401, w.Code)
@@ -280,7 +280,7 @@ func TestImageJobHTTPPersistsUsageThroughSettlementAndReplay(t *testing.T) {
 			var logs []model.Log
 			require.NoError(t, model.LOG_DB.Where("type = ?", model.LogTypeConsume).Find(&logs).Error)
 			require.Len(t, logs, 1)
-			assert.Equal(t, 150000, logs[0].Quota)
+			assert.Equal(t, 200000, logs[0].Quota)
 			assert.Equal(t, tc.wantTurn, logs[0].TworkTurn)
 			var other map[string]any
 			require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
@@ -296,7 +296,7 @@ func TestImageJobHTTPPersistsUsageThroughSettlementAndReplay(t *testing.T) {
 			}
 			require.NoError(t, model.DB.First(token, token.Id).Error)
 			assert.Zero(t, token.RemainQuota)
-			assert.Equal(t, 150000, token.UsedQuota)
+			assert.Equal(t, 200000, token.UsedQuota)
 		})
 	}
 }
@@ -351,7 +351,7 @@ func TestCanvasImageRouteRequiresModelAndReportsOwnPrice(t *testing.T) {
 
 func TestImageJobStuckReviewAndRefundRequireRoot(t *testing.T) {
 	_, token, _ := imageJobHTTPFixture(t, false)
-	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", token.Id).Update("remain_quota", 300000).Error)
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", token.Id).Update("remain_quota", 400000).Error)
 	ctx := context.Background()
 	create := func(requestID string, age int64) string {
 		job, _, err := model.CreateImageJob(ctx, token.Id, model.ImageJobRequest{ClientRequestID: requestID, ClientSessionID: "s", Prompt: "杯子"})
@@ -388,14 +388,14 @@ func TestImageJobStuckReviewAndRefundRequireRoot(t *testing.T) {
 	list := call(100, http.MethodGet, "/api/image-job/stuck", nil)
 	assert.Contains(t, list, stuck)
 	assert.NotContains(t, list, fresh)
-	assert.Contains(t, list, `"reserved_quota":150000`)
+	assert.Contains(t, list, `"reserved_quota":200000`)
 	assert.Contains(t, refund(100, stuck, "  "), `"success":false`)
 	assert.Contains(t, refund(100, fresh, "上游未出图"), `"success":false`)
-	assert.Contains(t, refund(100, stuck, "上游未出图"), `"refunded_quota":150000`)
+	assert.Contains(t, refund(100, stuck, "上游未出图"), `"refunded_quota":200000`)
 	assert.Contains(t, refund(100, stuck, "重复点击"), "已经结束")
 
 	require.NoError(t, model.DB.First(token, token.Id).Error)
-	assert.Equal(t, 150000, token.RemainQuota)
+	assert.Equal(t, 200000, token.RemainQuota)
 	// 三次被拒绝的退款由鉴权链路异步记兜底审计，等它们落盘再收尾。
 	require.Eventually(t, func() bool {
 		var count int64
